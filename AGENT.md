@@ -45,6 +45,8 @@ src/legacy/custom-select.js, custom-datetime.js  自绘下拉与日期时间控�
 src-tauri/src/lib.rs       Tauri 命令注册（薄包装）+ 数据档案读写
 src-tauri/src/updater.rs   检查更新 / 版本列表 / 下载 / 更新向导与安装
 src-tauri/src/lan_sync.rs  局域网发现、两段式推送、备份
+android/app/src/main/java/com/acta/xingji/ActaSyncPlugin.java  Android 原生文件桥
+                           （SAF 数据档案 / 导出暂存与写盘 / 通知等）
 scripts/smoke-test.js      无头冒烟测试（vite + puppeteer-core + 本机 Edge/Chrome）
 docs/                      `npm run build:pages` 的产物（GitHub Pages），勿手改
 ```
@@ -62,6 +64,7 @@ docs/                      `npm run build:pages` 的产物（GitHub Pages），�
 
 - **笔记 / 待办**：列表卡片 + 右侧编辑器；子任务（顺序模式、拖拽排序、批量添加、导出、**单独排期**）、打卡待办、优先级、开始 / 截止时间、双向关联。
 - **子待办排期**（v4.3.0-beta8）：子待办可有独立 `startAt` / `dueAt`（ISO，结构与父待办同款；归一化时非法值剔除，`sanitizeTaskSchedule`）。设置入口两处，**互为镜像**：编辑器行内 `.task-schedule` 列（排期显示区间 pill、逾期未完成染 `--danger-accent`、未排期为悬停现身的时钟按钮，点击展开 `.task-schedule-panel`）与属性面板 `.subtask-schedule-field` 区块；任一处确认后由 `bindTodoEditor` 里的 `syncTaskScheduleViews(taskId)` 就地同步另一处（不重建编辑器）。校验与父待办一致：截止晚于开始（都填时），只设一端也保存。`taskScheduleValue` / `taskIsScheduled` / `taskScheduleOverdue` 在 `interface.js`（`renderer.js` 里有 `taskIsScheduled` / `taskStartDate` / `taskDueDate`）。
+- **笔记 / 子任务导出与 Android 导出桥**：`src/legacy/note-export.js` 负责笔记导出（Markdown / 图片型 PDF / 文字型 PDF / 图片），`interface.js` 与 `renderer.js` 负责子任务与计划板导出；Android 统一走 `ActaSync.exportAsset`（data URL）与 `ActaSync.exportNote`（Markdown / TXT），由系统保存对话框（SAF `ACTION_CREATE_DOCUMENT`）选择位置与文件名。**大体积载荷不能随 `startActivityForResult` 的 `PluginCall` 进入 saved state**：`ActaSyncPlugin` 在拉起选择器前把 `dataUrl` / `content` 从 `call.getData()` 摘除，分块 Base64 解码并写入 `cacheDir` 的 `acta-export-*` 临时文件（`stagedExports` 以 callbackId 为键），选择器返回后在后台线程流式拷贝到目标 URI 并清理临时文件；进程被回收后回调找不到暂存文件时温和 `resolve()`。导出等待期间 JS 侧提前释放 canvas 与 PDF 字节数组（`buildImagePdfDataUrl` / `buildTextPdfDataUrl`），只留一份待传输的 data URL。
 - **日历**：年 / 月 / 周 / 日四种视图，周数、快速跳转、移动端独立滚动；`body.calendar-view` 把 `.workspace` 的编辑器列压成 0。**单独排期的子待办独立成条**：`calendarScheduledSubtasks()`（`{ item, task }` 伪条目，按 `task.startAt` / `task.dueAt` 跨天铺开 `calendarSubtasksByDate`）混入月 / 周 / 日视图的格内条目数组——分发函数 `calendarMonthEntryMarkup` / `calendarEntryMarkup` 按 `entry.task` 是否存在分流；月视图条目只有标题（月格不放勾选），周 / 日视图复用 `data-calendar-subtask-toggle` / `data-calendar-open` 委托事件；年视图只计入天格计数不渲染条目；侧栏日历徽标刻意保持父级口径（父待办 + 笔记，与待办 / 笔记计数同级）。
 - **计划板**：`#boardViewport` 内的相机画布，卡片 / 富文本 / 标注三类组件，图层、多选、撤销、导出 PNG/JPG/PDF；`body.board-view` 下编辑器是浮层。待办卡片的子待办行有两条显示过滤（「显示内容」面板）：`show.tasksDoneVisible`（已完成行去留，默认开）与 `show.tasksDoneOnly`（仅显示已完成，优先级更高、复盘用），画布与导出共用 `boardShownTasks()` 一个口径；`sanitizeBoards` 重建 widget 的 `show` 对象时逐键写默认值——**给「显示内容」加新开关必须同步补进 `sanitizeBoards`**，否则设置在归一化后被丢弃（`tasksDoneOnly` 就这样丢过）。
 - **总结 / 回收站**：整页视图，同样把编辑器列压成 0。
@@ -100,6 +103,7 @@ docs/                      `npm run build:pages` 的产物（GitHub Pages），�
 11. **标签页的网格与 localStorage 不要另起一套**：`.titlebar` 是四列 `brand / tabs / meta / controls`，`.workspace` 只剩一行 `side / list / editor`（`body.tab-side` 再加 `sidepane` 一列，见 `styles.css`）——两侧的竖缝靠 `--acta-sidebar-width` 对齐，整页视图的列宽覆盖规则依赖 `.workspace` 的结构；标签持久化的键仍是 `acta.tabs.v1`，改结构要在 `tabs.js` 的 `restore()` 里兼容旧版本，否则用户的标签布局会丢。
 12. **顶栏里的标签不能触发窗口拖动**：窗口拖动由 `tauri-bridge.js` 在 document 捕获阶段判定（`DRAG_BLOCKERS` + 6px 死区）。标签条进了顶栏后，`.tab-item` 必须在 `DRAG_BLOCKERS` 里，否则按住标签拖页面会变成拖窗口；新建 / 侧边 / 收起按钮是 `<button>`，本来就被拦。
 13. **macOS 顶栏不再居中品牌**：顶栏中段归标签页后，`.brand` 回左侧、`styles.css` 的 `padding-left: 84px` 让开原生红绿灯；不要再写回「logo 绝对居中」的规则，它会把标签条挤到一半。
+14. **Capacitor `startActivityForResult` 的调用参数会进 `savedInstanceState`**：`Bridge.saveInstanceState` 把 `pluginCallForLastActivity.getData().toString()` 写进 Bundle，`Plugin.saveInstanceState()` 又写一份 `_json`；系统文件选择器打开、Activity `onStop` 时 Bundle 经 Binder 回传系统，两份 UTF-16 JSON 超过每进程约 1 MB 事务上限就抛 `TransactionTooLargeException`，进程在后台被终止（用户看到的是点「保存」后闪退回桌面）。新增任何「先收大参数、再拉起系统 Activity」的插件方法，必须在 `startActivityForResult` 前把大字段从 `call.getData()` 里摘除（照 `ActaSyncPlugin.stageDataUrlExport` / `stageTextExport` 的缓存文件暂存模式），也不要把 Base64 解码 / 整块写文件放回主线程。
 
 ## 7. 常用命令
 

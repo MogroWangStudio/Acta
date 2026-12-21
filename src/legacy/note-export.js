@@ -724,6 +724,24 @@
     return `data:${mimeType};base64,${btoa(binary)}`;
   }
 
+  // 图片型 PDF 的 data URL：页面 canvas 与整份 PDF 字节在函数返回前即可
+  // 释放，等待系统保存对话框期间只剩一份 Base64 字符串常驻渲染进程。
+  async function buildImagePdfDataUrl(item, config) {
+    const canvases = await renderCanvases(item, config);
+    let pdf;
+    try {
+      pdf = buildPdf(canvases, config.pagePoints);
+    } finally {
+      canvases.length = 0;
+    }
+    return bytesToDataUrl(pdf, 'application/pdf');
+  }
+
+  async function buildTextPdfDataUrl(item, config) {
+    const pdfBytes = await buildTextPdf(item, config, fontBytesCache);
+    return bytesToDataUrl(pdfBytes, 'application/pdf');
+  }
+
   function dataUrlBlob(dataUrl) {
     const [header] = dataUrl.split(',');
     const type = /data:([^;]+)/.exec(header)?.[1] || 'application/octet-stream';
@@ -770,13 +788,12 @@
         if (activePdfKind() === 'text') {
           if (fontState !== 'ready') await downloadFont();
           const config = textPdfConfig();
-          const pdfBytes = await buildTextPdf(activeItem, config, fontBytesCache);
-          result = await saveAssets([{ fileName:`${baseName}.pdf`, mimeType:'application/pdf', dataUrl:bytesToDataUrl(pdfBytes, 'application/pdf') }]);
+          const dataUrl = await buildTextPdfDataUrl(activeItem, config);
+          result = await saveAssets([{ fileName:`${baseName}.pdf`, mimeType:'application/pdf', dataUrl }]);
         } else {
           const config = pdfConfig();
-          const canvases = await renderCanvases(activeItem, config);
-          const pdf = buildPdf(canvases, config.pagePoints);
-          result = await saveAssets([{ fileName:`${baseName}.pdf`, mimeType:'application/pdf', dataUrl:bytesToDataUrl(pdf, 'application/pdf') }]);
+          const dataUrl = await buildImagePdfDataUrl(activeItem, config);
+          result = await saveAssets([{ fileName:`${baseName}.pdf`, mimeType:'application/pdf', dataUrl }]);
         }
       } else {
         const config = imageConfig();
@@ -791,6 +808,7 @@
           mimeType,
           dataUrl: imageFormat === 'jpg' ? canvas.toDataURL('image/jpeg', quality) : canvas.toDataURL('image/png')
         }));
+        canvases.length = 0;
         result = await saveAssets(assets);
       }
       if (result) {

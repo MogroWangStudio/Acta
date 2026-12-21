@@ -9,6 +9,8 @@ import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.DocumentsContract;
 import android.util.Base64;
 import androidx.activity.result.ActivityResult;
@@ -20,6 +22,10 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
@@ -29,8 +35,10 @@ import java.util.ArrayDeque;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.concurrent.ConcurrentHashMap;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -54,12 +62,24 @@ public class ActaSyncPlugin extends Plugin {
     private static final int MAX_SYNC_FILE_BYTES = 32 * 1024 * 1024;
     private static final String FOLDER_PREFERENCES = "acta.folder.preferences";
     private static final String LAST_FOLDER_URI = "lastFolderUri";
+    private static final int EXPORT_BASE64_CHUNK_CHARS = 256 * 1024; // 4 的倍数，保证分块可独立解码
+    private static final int EXPORT_COPY_BUFFER_BYTES = 64 * 1024;
     private static final String[] APP_ICON_ALIASES = {
         "LauncherDefault",
         "LauncherPositive",
         "LauncherOutline",
         "LauncherOriginal"
     };
+
+    // 导出暂存：大体积载荷（PDF / 图片的 data URL、Markdown 正文）不进
+    // PluginCall —— Capacitor 在 startActivityForResult 后会把待决调用的
+    // 全部参数写进 Activity 的 savedInstanceState（同一份 JSON 还写两份），
+    // 系统文件选择器打开、Activity 进入 onStop 时随 Binder 回传系统；超过
+    // 每进程约 1 MB 的事务上限会抛出 TransactionTooLargeException，进程在
+    // 后台直接闪退（用户感知为「点保存回到桌面」）。现在拉起选择器前把大
+    // 字段从调用参数中摘除并流式落盘到 cacheDir 临时文件，选择器返回后再
+    // 由后台线程流式写入目标 URI，完成后立即清理。
+    private final Map<String, File> stagedExports = new ConcurrentHashMap<>();
 
     @PluginMethod
     public void clearAppCache(PluginCall call) {
@@ -561,7 +581,8 @@ public class ActaSyncPlugin extends Plugin {
             call.reject("笔记内容为空");
             return;
         }
-        if (content.getBytes(StandardCharsets.UTF_8).length > MAX_NOTE_BYTES) {
+        byte[] contentBytes = content.getBytes(StandardCharsets.UTF_8);
+        if (contentBytes.length > MAX_NOTE_BYTES) {
             call.reject("文件不能超过 5 MB");
             return;
         }
@@ -571,38 +592,45 @@ public class ActaSyncPlugin extends Plugin {
         boolean isPlainText = lowerName.endsWith(".txt");
         if (!isPlainText && !lowerName.endsWith(".md")) safeName += ".md";
 
+        // 正文同样是大体积调用参数：摘除后落盘暂存，避免进入 saved state。
+        JSObject data = call.getData();
+        if (data != null) data.remove("content");
+        try {
+            stageTextExport(call, contentBytes, isPlainText ? ".txt" : ".md");
+        } catch (Exception error) {
+            call.reject(error.getMessage() != null ? error.getMessage() : "无法写入导出文件", error);
+            return;
+        }
+
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType(isPlainText ? "text/plain" : "text/markdown");
         intent.putExtra(Intent.EXTRA_TITLE, safeName);
         intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-        startActivityForResult(call, intent, "noteExportResult");
+        try {
+            startActivityForResult(call, intent, "noteExportResult");
+        } catch (RuntimeException error) {
+            discardStagedExport(call);
+            call.reject("无法打开系统保存对话框", error);
+        }
     }
 
     @ActivityCallback
     private void noteExportResult(PluginCall call, ActivityResult result) {
         if (call == null) return;
-        Intent data = result.getData();
-        if (result.getResultCode() != Activity.RESULT_OK || data == null || data.getData() == null) {
+        File staged = stagedExports.remove(call.getCallbackId());
+        if (staged == null) {
+            // 暂存文件随旧进程/旧桥消失（例如选择器打开期间被系统回收）：温和结束。
             call.resolve();
             return;
         }
-
-        try {
-            Uri uri = data.getData();
-            String content = call.getString("content", "");
-            try (OutputStream output = getContext().getContentResolver().openOutputStream(uri, "wt")) {
-                if (output == null) throw new IllegalStateException("无法写入笔记文件");
-                output.write(content.getBytes(StandardCharsets.UTF_8));
-            }
-            DocumentFile exported = DocumentFile.fromSingleUri(getContext(), uri);
-            JSObject response = new JSObject();
-            response.put("fileName", exported != null && exported.getName() != null ? exported.getName() : call.getString("fileName"));
-            response.put("path", uri.toString());
-            call.resolve(response);
-        } catch (Exception error) {
-            call.reject(error.getMessage(), error);
+        Intent data = result.getData();
+        if (result.getResultCode() != Activity.RESULT_OK || data == null || data.getData() == null) {
+            deleteQuietly(staged);
+            call.resolve();
+            return;
         }
+        finishStagedExport(call, staged, data.getData(), call.getString("fileName"));
     }
 
     @PluginMethod
@@ -632,42 +660,135 @@ public class ActaSyncPlugin extends Plugin {
         if (safeName.trim().isEmpty()) safeName = "Acta note";
         safeName += extension;
 
+        // 关键：dataUrl 在拉起系统保存对话框之前从 PluginCall 中摘除并
+        // 流式解码到 cacheDir 临时文件——选择器打开时 Activity 进入 onStop，
+        // Capacitor 会把待决调用参数写入 savedInstanceState（同一份 JSON
+        // 写两份）经 Binder 回传，大文件会超限导致进程在后台闪退。
+        try {
+            stageDataUrlExport(call, dataUrl, prefix, extension);
+        } catch (Exception error) {
+            call.reject(error.getMessage() != null ? error.getMessage() : "导出文件数据无效", error);
+            return;
+        }
+
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType(mimeType);
         intent.putExtra(Intent.EXTRA_TITLE, safeName);
         intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-        startActivityForResult(call, intent, "assetExportResult");
+        try {
+            startActivityForResult(call, intent, "assetExportResult");
+        } catch (RuntimeException error) {
+            discardStagedExport(call);
+            call.reject("无法打开系统保存对话框", error);
+        }
     }
 
     @ActivityCallback
     private void assetExportResult(PluginCall call, ActivityResult result) {
         if (call == null) return;
-        Intent data = result.getData();
-        if (result.getResultCode() != Activity.RESULT_OK || data == null || data.getData() == null) {
+        File staged = stagedExports.remove(call.getCallbackId());
+        if (staged == null) {
+            // 暂存文件随旧进程/旧桥消失（例如选择器打开期间被系统回收）：温和结束。
             call.resolve();
             return;
         }
+        Intent data = result.getData();
+        if (result.getResultCode() != Activity.RESULT_OK || data == null || data.getData() == null) {
+            deleteQuietly(staged);
+            call.resolve();
+            return;
+        }
+        finishStagedExport(call, staged, data.getData(), call.getString("fileName"));
+    }
+
+    private File newStagedExportFile(String extension) throws IOException {
+        File directory = getContext().getCacheDir();
+        if (directory == null) throw new IOException("无法创建导出缓存文件");
+        return File.createTempFile("acta-export-", extension, directory);
+    }
+
+    private void stageTextExport(PluginCall call, byte[] bytes, String extension) throws IOException {
+        File staged = newStagedExportFile(extension);
+        boolean ready = false;
         try {
-            String mimeType = call.getString("mimeType", "");
-            String dataUrl = call.getString("dataUrl", "");
-            String prefix = "data:" + mimeType + ";base64,";
-            if (!dataUrl.startsWith(prefix)) throw new IllegalStateException("导出文件数据无效");
-            byte[] bytes = Base64.decode(dataUrl.substring(prefix.length()), Base64.DEFAULT);
-            if (bytes.length == 0 || bytes.length > MAX_EXPORT_ASSET_BYTES) throw new IllegalStateException("导出文件数据无效或超过 64 MB");
-            Uri uri = data.getData();
-            try (OutputStream output = getContext().getContentResolver().openOutputStream(uri, "wt")) {
-                if (output == null) throw new IllegalStateException("无法写入导出文件");
+            try (FileOutputStream output = new FileOutputStream(staged)) {
                 output.write(bytes);
             }
-            DocumentFile exported = DocumentFile.fromSingleUri(getContext(), uri);
-            JSObject response = new JSObject();
-            response.put("fileName", exported != null && exported.getName() != null ? exported.getName() : call.getString("fileName"));
-            response.put("path", uri.toString());
-            call.resolve(response);
-        } catch (Exception error) {
-            call.reject(error.getMessage(), error);
+            stagedExports.put(call.getCallbackId(), staged);
+            ready = true;
+        } finally {
+            if (!ready) deleteQuietly(staged);
         }
+    }
+
+    private void stageDataUrlExport(PluginCall call, String dataUrl, String prefix, String extension) throws IOException {
+        // 先把大字段从调用参数里摘掉：无论后续解码成功与否，PluginCall
+        // 的 JSON 里都不再包含 dataUrl。
+        JSObject data = call.getData();
+        if (data != null) data.remove("dataUrl");
+        File staged = newStagedExportFile(extension);
+        boolean ready = false;
+        try {
+            long written = 0;
+            try (FileOutputStream output = new FileOutputStream(staged)) {
+                int offset = prefix.length();
+                int end = dataUrl.length();
+                // 分块解码并写盘：避免一次性分配整份 PDF 大小的 byte[]
+                while (offset < end) {
+                    int chunk = Math.min(EXPORT_BASE64_CHUNK_CHARS, end - offset);
+                    if (chunk % 4 != 0) throw new IllegalStateException("导出文件数据无效");
+                    byte[] decoded = Base64.decode(dataUrl.substring(offset, offset + chunk), Base64.DEFAULT);
+                    output.write(decoded);
+                    written += decoded.length;
+                    if (written > MAX_EXPORT_ASSET_BYTES) throw new IllegalStateException("导出文件数据无效或超过 64 MB");
+                    offset += chunk;
+                }
+            }
+            if (written == 0) throw new IllegalStateException("导出文件数据无效");
+            stagedExports.put(call.getCallbackId(), staged);
+            ready = true;
+        } finally {
+            if (!ready) deleteQuietly(staged);
+        }
+    }
+
+    // 选择器返回后把暂存文件流式写入目标 URI：放到后台线程，避免在主线程
+    // 解码 / 写大文件造成 ANR，也避免整块 byte[] 常驻内存触发 OOM。
+    private void finishStagedExport(PluginCall call, File staged, Uri uri, String fallbackName) {
+        Context context = getContext();
+        Handler mainHandler = new Handler(Looper.getMainLooper());
+        new Thread(() -> {
+            try {
+                try (
+                    InputStream input = new FileInputStream(staged);
+                    OutputStream output = context.getContentResolver().openOutputStream(uri, "wt")
+                ) {
+                    if (output == null) throw new IllegalStateException("无法写入导出文件");
+                    byte[] buffer = new byte[EXPORT_COPY_BUFFER_BYTES];
+                    int count;
+                    while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
+                }
+                DocumentFile exported = DocumentFile.fromSingleUri(context, uri);
+                JSObject response = new JSObject();
+                response.put("fileName", exported != null && exported.getName() != null ? exported.getName() : fallbackName);
+                response.put("path", uri.toString());
+                mainHandler.post(() -> call.resolve(response));
+            } catch (Exception error) {
+                String message = error.getMessage() != null ? error.getMessage() : "无法写入导出文件";
+                mainHandler.post(() -> call.reject(message, error));
+            } finally {
+                deleteQuietly(staged);
+            }
+        }, "acta-export-write").start();
+    }
+
+    private void discardStagedExport(PluginCall call) {
+        deleteQuietly(stagedExports.remove(call.getCallbackId()));
+    }
+
+    private void deleteQuietly(File file) {
+        if (file != null && file.exists()) file.delete();
     }
 
     private JSONObject requireObject(JSONObject parent, String name) {

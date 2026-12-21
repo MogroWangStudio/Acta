@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <strong>Current version v4.3.0-beta8</strong>
+  <strong>Current version v4.3.0-beta9</strong>
 </p>
 
 Acta is a local-first notes and tasks app that brings writing, action, and organization into one calm workspace. The project shares a single web interface across Tauri desktop apps for Windows/macOS, a Capacitor Android app, and a modern-browser PWA.
@@ -37,6 +37,7 @@ Acta is a local-first notes and tasks app that brings writing, action, and organ
 - Folders, smart views, combinable task/note filters, and unified search; on mobile, the chevron beside the Inbox title opens a switcher with Inbox pinned first, so you can jump back to Inbox from any classification; a folder can be given a custom Emoji icon and color right in the create dialog (six presets plus a color picker); with the sidebar collapsed each folder is just its color circle (the rounded plate is gone) and the selected one is ringed in its own color; a folder page shows that folder's Emoji beside the title at full opacity over a soft glow of the same color, with a theme-colored spotlight gradient washing down over the page header from behind the title
 - Customizable navigation bar: page buttons in the desktop sidebar and mobile bottom bar can be toggled freely and independently of each other (All tasks and All notes are hidden by default and can be re-enabled in settings; the two right-hand slots of the mobile bottom bar can be swapped for any remaining page, while the outer two stay fixed to Inbox and Calendar, and pages already in use are excluded from the menus; the two slots follow the configured left-to-right order, and every combination keeps all four entries on the same row)
 - Rich-text editing and UTF-8 Markdown import/export for individual notes
+- Note export (Markdown / PDF / image): a live preview of the actual output before exporting, with paper size, orientation, margins, font size, and title/date toggles; PDF comes in image-based (fixed layout) and text-based (selectable, copyable, searchable, with the Noto Sans SC font downloaded on demand and cached) kinds, and images support long strips or fixed-ratio pages, PNG / JPG, custom dimensions, themes, background images, and watermarks; on Android every export goes through the system save dialog, and large files are staged to disk and streamed to the destination instead of being carried through the bridge call, so long notes no longer crash on save
 - A desktop context menu on an opaque panel, with cut, copy, paste, and select all for text, plus copy for any selected text
 - Window dragging on desktop: the titlebar and the focus-mode header both move the window, and while any secondary dialog is open the titlebar strip at the top of the viewport and the dialog's own header drag the window too; double-click maximizes or restores. On desktop the settings page fills the whole window (no dimmed backdrop or margins), with Windows minimize/maximize buttons built into the settings header
 - Simplified Chinese, Traditional Chinese, and English interfaces with theme and font settings
