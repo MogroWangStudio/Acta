@@ -164,7 +164,18 @@ jobs:
         run: npm ci
       - name: Build app bundle
         # 只产出 .app；dmg 由下一步自行打包，以便放入「启动修复」脚本与说明
-        run: npm run macos:build:app
+        # 失败时把日志末尾写进注解（公开页面不登录也能看到原因）并重试一次：
+        # 构建机偶发的下载失败不该让整次发布作废，真正的错误第二次照样失败。
+        shell: bash
+        run: |
+          set -uo pipefail
+          for attempt in 1 2; do
+            if npm run macos:build:app 2>&1 | tee build.log; then exit 0; fi
+            level=warning; [ "$attempt" = 2 ] && level=error
+            detail=$(tail -n 40 build.log | sed $'s/\x1b\\[[0-9;]*m//g' | tail -c 3500 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::${level} title=macOS build attempt ${attempt} failed::${detail}"
+          done
+          exit 1
       - name: Strip quarantine attribute from app bundle
         shell: bash
         run: |
