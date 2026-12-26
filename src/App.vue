@@ -56,7 +56,7 @@
              状态是这一整页的写入回执，所以守在右端、贴着窗口控件，
              不占标签条要用的横向空间。 -->
         <div class="titlebar-meta">
-          <span class="brand-version" aria-label="当前版本 4.3.0">4.3.0</span>
+          <span class="brand-version" aria-label="当前版本 4.4.0-beta.1">4.4.0-beta.1</span>
           <span id="saveState" data-i18n="saved" role="status" aria-live="polite">已保存</span>
         </div>
         <div class="mobile-titlebar-actions" id="mobileTitlebarActions">
@@ -329,6 +329,7 @@
               </div>
               <div class="data-profile-list-heading"><div><b id="dataProfileListTitle">数据档案</b><small id="dataProfileCount">0 个档案</small></div><span id="activeDataProfileSummary"></span></div>
               <div class="data-profile-list" id="dataProfileList" role="list"></div>
+              <div class="settings-group daily-backup-group" id="dailyBackupGroup" hidden><label class="settings-row"><span><b>每日自动备份</b><small>每天首次使用时存一份，每个档案保留最近 7 份</small></span><input id="dailyBackupSetting" type="checkbox" checked/></label></div>
               <p class="settings-status" id="workspaceStatus" role="status" aria-live="polite">正在读取行记数据档案…</p>
             </section>
 
@@ -512,8 +513,8 @@
               <div class="about-mark"><img src="/images/Acta Poster.jpg" alt="Acta" /></div>
               <div class="about-meta">
                 <div><small>产品</small><b>Acta</b></div>
-                <div><small>版本</small><b id="aboutVersion">4.3.0</b></div>
-                <div><small>本版更新日期</small><b>2026-12-21</b></div>
+                <div><small>版本</small><b id="aboutVersion">4.4.0-beta.1</b></div>
+                <div><small>本版更新日期</small><b>2026-12-26</b></div>
                 <div><small>桌面框架</small><b>Tauri（Windows/macOS），Capacitor（Android）</b></div>
               </div>
               <!-- 软件更新：独立板块（单层卡组，标题行 + 通道/来源行 +
@@ -991,6 +992,7 @@
     </div>
 
     <div class="sync-notice" id="syncNotice" role="status" aria-live="polite"><i></i><span></span></div>
+    <aside class="app-alert" id="appAlert" role="alert" hidden></aside>
     <div class="toast" id="toast" popover="manual"><span><svg><use href="#i-check"/></svg></span><p></p></div>
     <div class="context-menu" id="contextMenu" role="menu" aria-hidden="true"></div>
     <!-- 标签页右键菜单：与文本右键菜单同一个视觉语言（同 .context-menu），

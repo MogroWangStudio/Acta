@@ -4,11 +4,27 @@ apply plugin: 'com.android.application'
 // (shown in system app info, and checked for upgrade installs) matches releases.
 def packageJson = new groovy.json.JsonSlurper().parseText(file('../../package.json').text)
 def appVersionName = (packageJson.version ?: '0.0.0').toString()
-def verNum = { String s -> def m = (s =~ /(\d+)/); m.find() ? m.group(1) as int : 0 }
-def verParts = appVersionName.split('-')[0].split('\\.')
-def appVersionCode = verNum(verParts[0] ?: '0') * 1000000 +
-        (verParts.length > 1 ? verNum(verParts[1]) : 0) * 1000 +
-        (verParts.length > 2 ? verNum(verParts[2]) : 0)
+
+// APK 构建版本号：主版本 2 位 | 次版本 2 位 | 修订 2 位 | 渠道 2 位。
+//   4.4.0-beta.1 → 4040001    测试版：末两位是 beta 序号（01–89）
+//   4.4.0-rc.1   → 4040091    候选版：91–98
+//   4.4.0        → 4040099    正式版：固定 99，因此总能覆盖安装同版本的测试版
+// 4.3.x 及更早按 主*1000000+次*1000+修订 计算（最大 4003xxx），新规则的数字
+// 一定更大，老用户可以直接覆盖升级。写法认不出或超出范围时直接让构建失败，
+// 避免发布出一个装不上或分不清的安装包。
+def versionMatch = (appVersionName =~ /^(\d{1,2})\.(\d{1,2})\.(\d{1,2})(?:-(beta|rc)\.?(\d{1,2}))?$/)
+if (!versionMatch.matches()) {
+    throw new GradleException("无法从版本号 ${appVersionName} 计算 versionCode，应为 x.y.z、x.y.z-beta.N 或 x.y.z-rc.N")
+}
+def releaseSlot = 99
+if (versionMatch.group(4) != null) {
+    def isBeta = versionMatch.group(4) == 'beta'
+    def serial = versionMatch.group(5) as int
+    if (serial < 1 || serial > (isBeta ? 89 : 8)) throw new GradleException("预发布序号超出范围：${appVersionName}")
+    releaseSlot = isBeta ? serial : 90 + serial
+}
+def appVersionCode = (versionMatch.group(1) as int) * 1000000 + (versionMatch.group(2) as int) * 10000 +
+        (versionMatch.group(3) as int) * 100 + releaseSlot
 
 // Release signing reads android/keystore.properties (git-ignored; created locally
 // or by CI from the ANDROID_RELEASE_KEYSTORE_* secrets). Without it, release

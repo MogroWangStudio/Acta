@@ -32,14 +32,17 @@ import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.ArrayDeque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 @CapacitorPlugin(name = "ActaSync")
@@ -332,30 +335,36 @@ public class ActaSyncPlugin extends Plugin {
             }
 
             DocumentFile directory = requireDirectory(folder);
+            finishInterruptedWrite(folder, directory);
+            Set<String> removable = listedItemFiles(directory);
+            // 读取时跳过的坏文件不清理，留给用户找回。
+            JSONArray skipped = library.optJSONArray("skippedFiles");
+            if (skipped != null) for (int index = 0; index < skipped.length(); index++) removable.remove(skipped.optString(index));
             DocumentFile notesDirectory = getOrCreateDirectory(directory, NOTES_DIRECTORY);
             DocumentFile todosDirectory = getOrCreateDirectory(directory, TODOS_DIRECTORY);
-            writeDocument(directory, CLASSIFICATIONS_FILE, "application/json", classifications.toString(2));
-            Set<String> noteFiles = writeCollection(notesDirectory, files.optJSONObject(NOTES_DIRECTORY), true);
-            Set<String> todoFiles = writeCollection(todosDirectory, files.optJSONObject(TODOS_DIRECTORY), false);
+            Set<String> noteFiles = writeCollection(folder, NOTES_DIRECTORY, notesDirectory, files.optJSONObject(NOTES_DIRECTORY), true);
+            Set<String> todoFiles = writeCollection(folder, TODOS_DIRECTORY, todosDirectory, files.optJSONObject(TODOS_DIRECTORY), false);
+            Map<String, DocumentFile> rootFiles = childFiles(directory);
+            writeDocument(folder, "", directory, rootFiles, CLASSIFICATIONS_FILE, "application/json", classifications.toString(2));
             // 计划板先落盘（v5 每板一个文件进 boards/ 目录；v3/v4 仍是单一
             // boards.json），清单最后写：读的一方不会看到「清单已升格、板还没写」。
             boolean hasBoardsDirectory = files.has(BOARDS_DIRECTORY);
             if (hasBoardsDirectory) {
                 DocumentFile boardsDirectory = getOrCreateDirectory(directory, BOARDS_DIRECTORY);
-                Set<String> boardFiles = writeBoardCollection(boardsDirectory, files.optJSONObject(BOARDS_DIRECTORY));
-                cleanCollection(boardsDirectory, boardFiles);
+                Set<String> boardFiles = writeBoardCollection(folder, boardsDirectory, files.optJSONObject(BOARDS_DIRECTORY));
+                cleanCollection(boardsDirectory, boardFiles, removable);
                 DocumentFile legacyBoards = directory.findFile(BOARDS_FILE);
                 if (legacyBoards != null && legacyBoards.isFile()) legacyBoards.delete();
             } else {
                 JSONObject boards = files.optJSONObject(BOARDS_FILE);
-                if (boards != null) writeDocument(directory, BOARDS_FILE, "application/json", boards.toString(2));
+                if (boards != null) writeDocument(folder, "", directory, rootFiles, BOARDS_FILE, "application/json", boards.toString(2));
             }
             // 历史记录（可选）：bundle 带了才写，缺失不建空文件。
             JSONObject history = files.optJSONObject(HISTORY_FILE);
-            if (history != null) writeDocument(directory, HISTORY_FILE, "application/json", history.toString(2));
-            writeDocument(directory, DATA_MANIFEST_FILE, "application/json", manifest.toString(2));
-            cleanCollection(notesDirectory, noteFiles);
-            cleanCollection(todosDirectory, todoFiles);
+            if (history != null) writeDocument(folder, "", directory, rootFiles, HISTORY_FILE, "application/json", history.toString(2));
+            writeDocument(folder, "", directory, rootFiles, DATA_MANIFEST_FILE, "application/json", manifest.toString(2));
+            cleanCollection(notesDirectory, noteFiles, removable);
+            cleanCollection(todosDirectory, todoFiles, removable);
 
             DocumentFile legacy = directory.findFile(SYNC_FILE);
             if (legacy != null && legacy.isFile()) legacy.delete();
@@ -416,31 +425,42 @@ public class ActaSyncPlugin extends Plugin {
 
         try {
             DocumentFile directory = requireDirectory(folder);
+            finishInterruptedWrite(folder, directory);
             DocumentFile manifestFile = directory.findFile(DATA_MANIFEST_FILE);
             if (manifestFile == null || !manifestFile.isFile()) {
                 downloadLibraryLegacy(call);
                 return;
             }
 
-            JSONObject manifest = readJsonDocument(manifestFile);
+            ReadReport report = new ReadReport();
+            JSONObject manifest;
+            try {
+                manifest = readJsonDocument(manifestFile);
+            } catch (JSONException error) {
+                // 清单损坏：按文件夹里实际存在的文件重建，内容不丢。
+                report.damaged.add(DATA_MANIFEST_FILE);
+                manifest = rebuildManifest(directory);
+            }
             if (!"acta-data-folder".equals(manifest.optString("format"))) {
                 throw new IllegalStateException("This is not a valid Acta data folder manifest");
             }
-            DocumentFile classificationsFile = requireFile(directory, manifest.optString("classifications", CLASSIFICATIONS_FILE));
-            DocumentFile notesDirectory = requireChildDirectory(directory, NOTES_DIRECTORY);
-            DocumentFile todosDirectory = requireChildDirectory(directory, TODOS_DIRECTORY);
-            JSONObject noteFiles = readNoteFiles(notesDirectory, manifest.optJSONArray("notes"));
-            JSONObject todoFiles = readJsonCollection(todosDirectory, manifest.optJSONArray("todos"));
+            if (!CLASSIFICATIONS_FILE.equals(manifest.optString("classifications", CLASSIFICATIONS_FILE))) {
+                throw new IllegalStateException("Invalid classifications file name");
+            }
+            JSONObject classificationsHolder = new JSONObject();
+            readJsonInto(classificationsHolder, childFiles(directory), CLASSIFICATIONS_FILE, report);
+            JSONObject noteFiles = readNoteFiles(childFiles(directory.findFile(NOTES_DIRECTORY)), manifest.optJSONArray("notes"), report);
+            JSONObject todoFiles = readJsonCollection(childFiles(directory.findFile(TODOS_DIRECTORY)), manifest.optJSONArray("todos"), report);
             int manifestVersion = manifest.optInt("version", 2);
 
             JSONObject files = new JSONObject();
             files.put(DATA_MANIFEST_FILE, manifest);
-            files.put(CLASSIFICATIONS_FILE, readJsonDocument(classificationsFile));
+            if (classificationsHolder.has(CLASSIFICATIONS_FILE)) files.put(CLASSIFICATIONS_FILE, classificationsHolder.get(CLASSIFICATIONS_FILE));
             // 计划板：v5 按 manifest.boardFiles 清单从 boards/ 目录逐板读取；
             // v3/v4 仍是单一 boards.json，缺失（v3 档案）时不下发空板，让前端
             // 沿用本机已有的板。
             if (manifestVersion >= DATA_FOLDER_VERSION) {
-                JSONObject boardFiles = readBoardCollection(requireChildDirectory(directory, BOARDS_DIRECTORY), manifest.optJSONArray("boardFiles"));
+                JSONObject boardFiles = readBoardCollection(childFiles(directory.findFile(BOARDS_DIRECTORY)), manifest.optJSONArray("boardFiles"), report);
                 files.put(BOARDS_DIRECTORY, boardFiles);
             } else {
                 DocumentFile boardsFile = directory.findFile(BOARDS_FILE);
@@ -450,11 +470,17 @@ public class ActaSyncPlugin extends Plugin {
             files.put(TODOS_DIRECTORY, todoFiles);
             // 历史记录（可选）：旧档案没有 history.json 时不注入空文件。
             DocumentFile historyFile = directory.findFile(HISTORY_FILE);
-            if (historyFile != null && historyFile.isFile()) files.put(HISTORY_FILE, readJsonDocument(historyFile));
+            if (historyFile != null && historyFile.isFile()) {
+                try { files.put(HISTORY_FILE, readJsonDocument(historyFile)); } catch (JSONException ignored) { /* 操作历史坏了不影响内容 */ }
+            }
             JSONObject bundle = new JSONObject();
             bundle.put("format", "acta-data-folder-bundle");
             bundle.put("version", manifestVersion >= DATA_FOLDER_VERSION ? DATA_FOLDER_VERSION : (manifestVersion >= 3 ? 3 : 2));
             bundle.put("files", files);
+            if (!report.damaged.isEmpty()) {
+                bundle.put("damaged", new JSONArray(report.damaged));
+                bundle.put("missing", new JSONArray(report.missing));
+            }
 
             JSObject response = new JSObject();
             response.put("library", JSObject.fromJSONObject(bundle));
@@ -812,21 +838,6 @@ public class ActaSyncPlugin extends Plugin {
         return directory;
     }
 
-    private DocumentFile requireChildDirectory(DocumentFile parent, String name) {
-        DocumentFile directory = parent.findFile(name);
-        if (directory == null || !directory.isDirectory()) {
-            throw new IllegalStateException("Missing data folder directory: " + name);
-        }
-        return directory;
-    }
-
-    private DocumentFile requireFile(DocumentFile parent, String name) {
-        if (!CLASSIFICATIONS_FILE.equals(name)) throw new IllegalStateException("Invalid classifications file name");
-        DocumentFile file = parent.findFile(name);
-        if (file == null || !file.isFile()) throw new IllegalStateException("Missing data folder file: " + name);
-        return file;
-    }
-
     private boolean isGeneratedItemFileName(String name) {
         return name != null && name.matches("(?i)^item-[a-f0-9]+\\.(json|md)$");
     }
@@ -839,19 +850,130 @@ public class ActaSyncPlugin extends Plugin {
         return isGeneratedItemFileName(name) && (allowMarkdown || name.toLowerCase(Locale.US).endsWith(".json"));
     }
 
-    private void writeDocument(DocumentFile directory, String name, String mimeType, String content) throws Exception {
-        DocumentFile file = directory.findFile(name);
-        if (file == null) file = directory.createFile(mimeType, name);
+    // —— 防中断写入 ——
+    // 系统文件夹接口没有「写好再替换」的操作，只能清空原文件再写。因此先把
+    // 完整内容存进应用私有目录，再写目标文件，写完即删；中途断电或被杀后，
+    // 下次读写同一文件夹时据此补完。
+    private File pendingWriteFile(String folder) {
+        // 每个文件夹各记一份：换文件夹保存不会冲掉另一个没补完的记录。
+        String key = java.util.UUID.nameUUIDFromBytes(folder.getBytes(StandardCharsets.UTF_8)).toString();
+        return new File(getContext().getFilesDir(), "acta-pending-write-" + key + ".json");
+    }
+
+    private void writeDocument(String folder, String directoryName, DocumentFile directory, Map<String, DocumentFile> children, String name, String mimeType, String content) throws Exception {
+        DocumentFile file = children.get(name);
+        if (file != null && content.equals(readDocument(file))) return; // 没变就不碰
+        JSONObject pending = new JSONObject();
+        pending.put("folder", folder);
+        pending.put("directory", directoryName);
+        pending.put("name", name);
+        pending.put("mimeType", mimeType);
+        pending.put("content", content);
+        File journal = pendingWriteFile(folder);
+        File temporary = new File(journal.getPath() + ".tmp");
+        try (FileOutputStream output = new FileOutputStream(temporary)) {
+            output.write(pending.toString().getBytes(StandardCharsets.UTF_8));
+            output.getFD().sync();
+        }
+        if (!temporary.renameTo(journal)) throw new IOException("Cannot prepare data folder file: " + name);
+        if (file == null) {
+            file = directory.createFile(mimeType, name);
+            if (file != null) children.put(name, file);
+        }
         if (file == null || !file.isFile()) throw new IllegalStateException("Cannot create data folder file: " + name);
+        overwriteDocument(file, content);
+        deleteQuietly(journal);
+    }
+
+    private void overwriteDocument(DocumentFile file, String content) throws Exception {
         try (OutputStream output = getContext().getContentResolver().openOutputStream(file.getUri(), "wt")) {
-            if (output == null) throw new IllegalStateException("Cannot write data folder file: " + name);
+            if (output == null) throw new IllegalStateException("Cannot write data folder file: " + file.getName());
             output.write(content.getBytes(StandardCharsets.UTF_8));
         }
     }
 
-    private Set<String> writeCollection(DocumentFile directory, JSONObject files, boolean allowMarkdown) throws Exception {
+    // 只在目标文件确实停在半截（内容是待写内容的开头一段）时补完；期间若被
+    // 别的设备改成了其他内容，以文件夹里的为准。
+    private void finishInterruptedWrite(String folder, DocumentFile root) throws Exception {
+        File journal = pendingWriteFile(folder);
+        if (!journal.isFile()) return;
+        JSONObject pending;
+        try (InputStream input = new FileInputStream(journal)) {
+            pending = new JSONObject(readStream(input, MAX_SYNC_FILE_BYTES * 2));
+        } catch (JSONException error) {
+            deleteQuietly(journal);
+            return;
+        }
+        if (!folder.equals(pending.optString("folder"))) return;
+        String directoryName = pending.optString("directory");
+        DocumentFile directory = directoryName.isEmpty() ? root : root.findFile(directoryName);
+        DocumentFile file = directory == null ? null : directory.findFile(pending.optString("name"));
+        String content = pending.optString("content");
+        if (file != null && file.isFile()) {
+            byte[] expected = content.getBytes(StandardCharsets.UTF_8);
+            byte[] actual = readBytes(file);
+            boolean partial = actual.length < expected.length;
+            for (int index = 0; partial && index < actual.length; index++) partial = actual[index] == expected[index];
+            if (partial) overwriteDocument(file, content);
+        }
+        deleteQuietly(journal);
+    }
+
+    private Map<String, DocumentFile> childFiles(DocumentFile directory) {
+        Map<String, DocumentFile> files = new HashMap<>();
+        if (directory == null || !directory.isDirectory()) return files;
+        for (DocumentFile child : directory.listFiles()) {
+            String name = child.getName();
+            if (name != null && child.isFile()) files.put(name, child);
+        }
+        return files;
+    }
+
+    // 上一份清单登记过的文件名：清理旧文件只针对它们，认不出的文件不动。
+    private Set<String> listedItemFiles(DocumentFile directory) throws Exception {
+        Set<String> names = new HashSet<>();
+        DocumentFile manifestFile = directory.findFile(DATA_MANIFEST_FILE);
+        if (manifestFile == null || !manifestFile.isFile()) return names;
+        JSONObject manifest;
+        try { manifest = readJsonDocument(manifestFile); } catch (JSONException error) { return names; }
+        for (String collection : new String[] { "notes", "todos", "boardFiles" }) {
+            JSONArray entries = manifest.optJSONArray(collection);
+            if (entries == null) continue;
+            for (int index = 0; index < entries.length(); index++) {
+                JSONObject entry = entries.optJSONObject(index);
+                if (entry == null) continue;
+                for (String key : new String[] { "config", "markdown", "file" }) {
+                    if (entry.has(key)) names.add(entry.optString(key));
+                }
+            }
+        }
+        return names;
+    }
+
+    private JSONObject rebuildManifest(DocumentFile directory) throws JSONException {
+        TreeSet<String> stems = new TreeSet<>();
+        for (String name : childFiles(directory.findFile(NOTES_DIRECTORY)).keySet()) {
+            if (isSafeItemFileName(name, true)) stems.add(name.substring(0, name.lastIndexOf('.')));
+        }
+        JSONArray notes = new JSONArray();
+        for (String stem : stems) notes.put(new JSONObject().put("config", stem + ".json").put("markdown", stem + ".md"));
+        JSONArray todos = new JSONArray();
+        for (String name : new TreeSet<>(childFiles(directory.findFile(TODOS_DIRECTORY)).keySet())) {
+            if (isSafeItemFileName(name, false)) todos.put(new JSONObject().put("file", name));
+        }
+        JSONArray boards = new JSONArray();
+        for (String name : new TreeSet<>(childFiles(directory.findFile(BOARDS_DIRECTORY)).keySet())) {
+            if (isGeneratedBoardFileName(name)) boards.put(new JSONObject().put("file", name));
+        }
+        return new JSONObject().put("format", "acta-data-folder").put("version", DATA_FOLDER_VERSION).put("libraryVersion", 1)
+            .put("classifications", CLASSIFICATIONS_FILE).put("boards", BOARDS_DIRECTORY).put("history", HISTORY_FILE)
+            .put("boardFiles", boards).put("notes", notes).put("todos", todos);
+    }
+
+    private Set<String> writeCollection(String folder, String directoryName, DocumentFile directory, JSONObject files, boolean allowMarkdown) throws Exception {
         JSONObject collection = files == null ? new JSONObject() : files;
         Set<String> expectedFiles = new HashSet<>();
+        Map<String, DocumentFile> children = childFiles(directory);
         Iterator<String> names = collection.keys();
         while (names.hasNext()) {
             String name = names.next();
@@ -863,7 +985,7 @@ public class ActaSyncPlugin extends Plugin {
             else if (value instanceof JSONArray) content = ((JSONArray) value).toString(2);
             else throw new IllegalStateException("Invalid data folder file contents: " + name);
             String mimeType = name.toLowerCase(Locale.US).endsWith(".md") ? "text/markdown" : "application/json";
-            writeDocument(directory, name, mimeType, content);
+            writeDocument(folder, directoryName, directory, children, name, mimeType, content);
             expectedFiles.add(name);
         }
         return expectedFiles;
@@ -871,47 +993,77 @@ public class ActaSyncPlugin extends Plugin {
 
     // 计划板集合：boards/ 目录下每板一个 board-<id>.json，与条目文件同一
     // 写入路径，仅文件名校验不同。
-    private Set<String> writeBoardCollection(DocumentFile directory, JSONObject files) throws Exception {
+    private Set<String> writeBoardCollection(String folder, DocumentFile directory, JSONObject files) throws Exception {
         JSONObject collection = files == null ? new JSONObject() : files;
         Set<String> expectedFiles = new HashSet<>();
+        Map<String, DocumentFile> children = childFiles(directory);
         Iterator<String> names = collection.keys();
         while (names.hasNext()) {
             String name = names.next();
             if (!isGeneratedBoardFileName(name)) throw new IllegalStateException("Invalid board file name: " + name);
             Object value = collection.get(name);
             if (!(value instanceof JSONObject)) throw new IllegalStateException("Invalid data folder file contents: " + name);
-            writeDocument(directory, name, "application/json", ((JSONObject) value).toString(2));
+            writeDocument(folder, BOARDS_DIRECTORY, directory, children, name, "application/json", ((JSONObject) value).toString(2));
             expectedFiles.add(name);
         }
         return expectedFiles;
     }
 
-    private void cleanCollection(DocumentFile directory, Set<String> expectedFiles) {
+    private void cleanCollection(DocumentFile directory, Set<String> expectedFiles, Set<String> removable) {
         for (DocumentFile existing : directory.listFiles()) {
             String name = existing.getName();
-            if (existing.isFile() && (isGeneratedItemFileName(name) || isGeneratedBoardFileName(name)) && !expectedFiles.contains(name)) existing.delete();
+            if (existing.isFile() && (isGeneratedItemFileName(name) || isGeneratedBoardFileName(name)) && !expectedFiles.contains(name) && removable.contains(name)) existing.delete();
+        }
+    }
+
+    private String readStream(InputStream input, int limit) throws IOException {
+        return new String(readBytes(input, limit), StandardCharsets.UTF_8);
+    }
+
+    private byte[] readBytes(InputStream input, int limit) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        int count;
+        while ((count = input.read(buffer)) != -1) {
+            if (bytes.size() + count > limit) throw new IOException("A data folder file exceeds 32 MB");
+            bytes.write(buffer, 0, count);
+        }
+        return bytes.toByteArray();
+    }
+
+    private byte[] readBytes(DocumentFile file) throws Exception {
+        try (InputStream input = getContext().getContentResolver().openInputStream(file.getUri())) {
+            if (input == null) throw new IllegalStateException("Cannot read data folder file: " + file.getName());
+            return readBytes(input, MAX_SYNC_FILE_BYTES);
         }
     }
 
     private String readDocument(DocumentFile file) throws Exception {
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        try (InputStream input = getContext().getContentResolver().openInputStream(file.getUri())) {
-            if (input == null) throw new IllegalStateException("Cannot read data folder file: " + file.getName());
-            byte[] buffer = new byte[8192];
-            int count;
-            while ((count = input.read(buffer)) != -1) {
-                if (bytes.size() + count > MAX_SYNC_FILE_BYTES) throw new IllegalStateException("A data folder file exceeds 32 MB");
-                bytes.write(buffer, 0, count);
-            }
-        }
-        return bytes.toString(StandardCharsets.UTF_8.name());
+        return new String(readBytes(file), StandardCharsets.UTF_8);
     }
 
     private JSONObject readJsonDocument(DocumentFile file) throws Exception {
         return new JSONObject(readDocument(file));
     }
 
-    private JSONObject readNoteFiles(DocumentFile directory, JSONArray entries) throws Exception {
+    // 单个文件缺失或内容残缺时登记并跳过，不让一条坏笔记拖垮整份档案；
+    // 没有权限、存储掉线等其他错误照旧整体报错。
+    private static final class ReadReport {
+        final Set<String> damaged = new HashSet<>();
+        final Set<String> missing = new HashSet<>();
+    }
+
+    private void readJsonInto(JSONObject target, Map<String, DocumentFile> children, String name, ReadReport report) throws Exception {
+        DocumentFile file = children.get(name);
+        if (file == null) {
+            report.damaged.add(name);
+            report.missing.add(name);
+            return;
+        }
+        try { target.put(name, readJsonDocument(file)); } catch (JSONException error) { report.damaged.add(name); }
+    }
+
+    private JSONObject readNoteFiles(Map<String, DocumentFile> children, JSONArray entries, ReadReport report) throws Exception {
         JSONObject files = new JSONObject();
         JSONArray collection = entries == null ? new JSONArray() : entries;
         for (int index = 0; index < collection.length(); index++) {
@@ -922,44 +1074,42 @@ public class ActaSyncPlugin extends Plugin {
                 if (!isSafeItemFileName(configName, false) || !isSafeItemFileName(markdownName, true) || !markdownName.toLowerCase(Locale.US).endsWith(".md")) {
                     throw new IllegalStateException("Invalid note file name");
                 }
-                files.put(configName, readJsonDocument(requireItemFile(directory, configName)));
-                files.put(markdownName, readDocument(requireItemFile(directory, markdownName)));
+                readJsonInto(files, children, configName, report);
+                DocumentFile markdown = children.get(markdownName);
+                if (markdown == null) {
+                    report.damaged.add(markdownName);
+                    report.missing.add(markdownName);
+                } else files.put(markdownName, readDocument(markdown));
             } else {
                 String name = entry.getString("file");
                 if (!isSafeItemFileName(name, false)) throw new IllegalStateException("Invalid note file name");
-                files.put(name, readJsonDocument(requireItemFile(directory, name)));
+                readJsonInto(files, children, name, report);
             }
         }
         return files;
     }
 
-    private JSONObject readJsonCollection(DocumentFile directory, JSONArray entries) throws Exception {
+    private JSONObject readJsonCollection(Map<String, DocumentFile> children, JSONArray entries, ReadReport report) throws Exception {
         JSONObject files = new JSONObject();
         JSONArray collection = entries == null ? new JSONArray() : entries;
         for (int index = 0; index < collection.length(); index++) {
             String name = collection.getJSONObject(index).getString("file");
             if (!isSafeItemFileName(name, false)) throw new IllegalStateException("Invalid item file name: " + name);
-            files.put(name, readJsonDocument(requireItemFile(directory, name)));
+            readJsonInto(files, children, name, report);
         }
         return files;
     }
 
     // 计划板集合读取：按 manifest.boardFiles 清单逐板读取 boards/ 目录文件。
-    private JSONObject readBoardCollection(DocumentFile directory, JSONArray entries) throws Exception {
+    private JSONObject readBoardCollection(Map<String, DocumentFile> children, JSONArray entries, ReadReport report) throws Exception {
         JSONObject files = new JSONObject();
         JSONArray collection = entries == null ? new JSONArray() : entries;
         for (int index = 0; index < collection.length(); index++) {
             String name = collection.getJSONObject(index).getString("file");
             if (!isGeneratedBoardFileName(name)) throw new IllegalStateException("Invalid board file name: " + name);
-            files.put(name, readJsonDocument(requireItemFile(directory, name)));
+            readJsonInto(files, children, name, report);
         }
         return files;
-    }
-
-    private DocumentFile requireItemFile(DocumentFile directory, String name) {
-        DocumentFile file = directory.findFile(name);
-        if (file == null || !file.isFile()) throw new IllegalStateException("Missing data folder item: " + name);
-        return file;
     }
 
     private DocumentFile requireDirectory(String folder) {

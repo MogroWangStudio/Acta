@@ -10550,7 +10550,7 @@ function getSyncBridge() {
     acceptIncoming: () => native.acceptIncoming().then(result => (result?.bundle ? result.bundle : result)),
     confirmIncoming: () => native.confirmIncoming(),
     rejectIncoming: () => native.rejectIncoming(),
-    backupLocal: (bundle, profileName) => native.backupLocal({ bundle, profileName })
+    backupLocal: (bundle, profileName, kind) => native.backupLocal({ bundle, profileName, ...(kind ? { kind } : {}) })
   };
   const listen = (event, handler) => (native.addListener
     ? native.addListener(event, payload => handler({ payload }))
@@ -10565,21 +10565,72 @@ function getSyncBridge() {
   };
 })();
 
+// —— 更新日志渲染（桌面更新弹窗、安卓更新弹窗、版本列表共用）——
+// Release 说明是 Markdown 且来自网络：先整体转义，再只认标题、列表、粗体、
+// 行内代码与 https 链接这几种写法，其余一律按纯文字显示。
+function releaseNotesHTML(value) {
+  const inline = raw => escapeHTML(raw)
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/\[([^\]]+)\]\((https:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  const html = [];
+  let depth = 0;
+  let paragraph = [];
+  const flush = () => { if (paragraph.length) html.push(`<p>${inline(paragraph.join(' '))}</p>`); paragraph = []; };
+  const closeLists = to => { while (depth > to) { html.push('</ul>'); depth -= 1; } };
+  String(value || '').replace(/\r/g, '').split('\n').forEach(line => {
+    const text = line.trim();
+    if (!text || /^(-{3,}|\*{3,}|_{3,}|```.*)$/.test(text)) { flush(); if (!text) return; closeLists(0); return; }
+    // 「## v4.2.0（日期）」与弹窗、版本行里的版本号重复。
+    if (/^#{1,2}\s*v?\d+\.\d+\.\d+/i.test(text)) return;
+    const heading = text.match(/^#{1,6}\s+(.*)$/);
+    if (heading) { flush(); closeLists(0); html.push(`<h4>${inline(heading[1])}</h4>`); return; }
+    const bullet = line.match(/^(\s*)(?:[-*+]|\d+[.)])\s+(.*)$/);
+    if (bullet) {
+      flush();
+      const level = bullet[1].replace(/\t/g, '  ').length >= 2 && depth ? 2 : 1;
+      closeLists(level);
+      while (depth < level) { html.push('<ul>'); depth += 1; }
+      html.push(`<li>${inline(bullet[2])}</li>`);
+      return;
+    }
+    if (depth && /^\s{2,}/.test(line)) { html.push(html.pop().replace(/<\/li>$/, ` ${inline(text)}</li>`)); return; }
+    closeLists(0);
+    paragraph.push(text.replace(/^>\s*/, ''));
+  });
+  flush();
+  closeLists(0);
+  return html.join('');
+}
+
+// 更新弹窗的骨架，桌面（updater.js）与安卓（下方）共用；样式在 interface.css。
+function updateDialogMarkup() {
+  return `
+    <header class="relation-dialog-head"><span><svg><use href="#i-download"/></svg></span><div><h3 class="acta-updater-title"></h3><small class="acta-updater-version"></small></div></header>
+    <div class="relation-dialog-body acta-updater-body">
+      <p class="acta-updater-message" role="status"></p>
+      <section class="acta-updater-notes" tabindex="0"><div class="release-notes"></div></section>
+      <div class="acta-updater-progress"><div class="acta-updater-track"><div class="acta-updater-bar"></div></div><p class="acta-updater-percent"></p></div>
+    </div>
+    <footer class="settings-actions acta-updater-actions"><button type="button" class="settings-button secondary"></button><button type="button" class="settings-button primary"></button></footer>`;
+}
+
 // Android 应用内更新：检查 GitHub Release 的安卓安装包 → 询问 → 下载（进度）→
 // 下载完成后自动拉起系统安装器（未授「安装未知应用」时先跳转授权页，授权后
 // 重试）。桌面端更新走 updater.js（Tauri 机制），本模块只在安卓原生容器内启用。
 (function initAndroidUpdaterBridge() {
   const native = window.Capacitor?.Plugins?.ActaUpdater;
   if (!native) return;
-  const language = () => (window.settings?.language === 'en' ? 'en' : window.settings?.language === 'zh-Hant' ? 'zh-Hant' : 'zh'); // ja/ko/fr/de/es/ru 暂回退英文文案
+  const language = () => (settings?.language === 'zh' ? (interfaceLanguageIsTraditional() ? 'zh-Hant' : 'zh') : 'en'); // settings 是顶层 let，不在 window 上；其余语言暂用英文文案
   const copy = {
     zh: {
       title: '发现新版本',
-      ask: '发现新版本，是否下载并安装？下载完成后会自动打开系统安装程序。',
+      ask: '下载完成后会自动打开系统安装程序，笔记和待办不受影响。',
       installing: '下载完成，正在打开安装程序…',
       permission: '需要允许 Acta 安装未知应用。已为你打开系统设置，授权后点击下方按钮继续。',
       retry: '已授权，继续安装',
-      failed: '更新失败：{detail}',
+      failed: '{detail}',
+      failedTitle: '更新没有完成',
       notesEmpty: '（暂无更新说明）',
       later: '稍后',
       update: '下载更新',
@@ -10588,11 +10639,12 @@ function getSyncBridge() {
     },
     en: {
       title: 'Update available',
-      ask: 'Download and install the update now? The system installer opens automatically once the download finishes.',
+      ask: 'The system installer opens once the download finishes. Your notes and tasks are not affected.',
       installing: 'Download complete — opening the installer…',
       permission: 'Acta needs permission to install unknown apps. System settings is open — tap the button below after granting it.',
       retry: 'Granted, continue install',
-      failed: 'Update failed: {detail}',
+      failed: '{detail}',
+      failedTitle: 'The update did not finish',
       notesEmpty: '(no release notes)',
       later: 'Later',
       update: 'Download update',
@@ -10601,11 +10653,12 @@ function getSyncBridge() {
     },
     'zh-Hant': {
       title: '發現新版本',
-      ask: '發現新版本，是否下載並安裝？下載完成後會自動開啟系統安裝程式。',
+      ask: '下載完成後會自動開啟系統安裝程式，筆記和待辦不受影響。',
       installing: '下載完成，正在開啟安裝程式…',
       permission: '需要允許 Acta 安裝未知應用。已為你開啟系統設定，授權後點擊下方按鈕繼續。',
       retry: '已授權，繼續安裝',
-      failed: '更新失敗：{detail}',
+      failed: '{detail}',
+      failedTitle: '更新沒有完成',
       notesEmpty: '（暫無更新說明）',
       later: '稍後',
       update: '下載更新',
@@ -10619,6 +10672,8 @@ function getSyncBridge() {
     return message;
   };
 
+  const versionLine = version => `v${String(byId('aboutVersion')?.textContent || '').trim()} → v${version}`;
+
   let dialog = null;
   let state = 'idle';
   let pending = null; // { version, url, size, notes, htmlUrl, filePath? }
@@ -10626,39 +10681,8 @@ function getSyncBridge() {
   const ensureDialog = () => {
     if (dialog) return dialog;
     dialog = document.createElement('dialog');
-    dialog.className = 'acta-updater-dialog';
-    dialog.innerHTML = `
-      <style>
-        .acta-updater-dialog { border: 0; padding: 0; border-radius: 16px; background: #f6f2e9; color: #3a3126;
-          box-shadow: 0 18px 60px rgba(40, 32, 20, .28); width: min(400px, calc(100vw - 48px)); }
-        .acta-updater-dialog::backdrop { background: rgba(30, 24, 15, .42); }
-        .acta-updater-card { padding: 22px 24px 20px; }
-        .acta-updater-card h3 { margin: 0 0 8px; font-size: 17px; }
-        .acta-updater-card .acta-updater-version { margin: 0 0 10px; font-size: 13px; font-weight: 600; color: #8a7d68; }
-        .acta-updater-card .acta-updater-notes { margin: 0 0 14px; font-size: 12.5px; line-height: 1.6; color: #6f6350;
-          max-height: 96px; overflow: auto; white-space: pre-line; }
-        .acta-updater-card .acta-updater-track { height: 6px; border-radius: 3px; background: #ded6c3; overflow: hidden; margin-bottom: 8px; }
-        .acta-updater-card .acta-updater-bar { height: 100%; width: 0; border-radius: 3px; background: #6f6350; transition: width .25s ease; }
-        .acta-updater-card .acta-updater-percent { margin: 0 0 16px; font-size: 12px; color: #8a7d68; min-height: 16px; }
-        .acta-updater-card .acta-updater-actions { display: flex; justify-content: flex-end; gap: 10px; }
-        .acta-updater-card button { border: 0; border-radius: 9px; padding: 8px 18px; font-size: 13px; cursor: pointer;
-          background: #4a4036; color: #f6f2e9; }
-        .acta-updater-card button:hover { background: #3a3126; }
-        .acta-updater-card button.secondary { background: transparent; color: #6f6350; }
-        .acta-updater-card button.secondary:hover { background: rgba(74, 64, 54, .08); }
-        .acta-updater-card button:disabled { opacity: .45; cursor: default; }
-      </style>
-      <div class="acta-updater-card">
-        <h3 class="acta-updater-title"></h3>
-        <p class="acta-updater-version"></p>
-        <p class="acta-updater-notes"></p>
-        <div class="acta-updater-track" hidden><div class="acta-updater-bar"></div></div>
-        <p class="acta-updater-percent"></p>
-        <div class="acta-updater-actions">
-          <button type="button" class="secondary"></button>
-          <button type="button" class="primary"></button>
-        </div>
-      </div>`;
+    dialog.className = 'relation-dialog acta-updater-dialog';
+    dialog.innerHTML = updateDialogMarkup();
     document.body.appendChild(dialog);
     dialog.addEventListener('cancel', event => {
       if (state === 'download' || state === 'installing') event.preventDefault();
@@ -10672,22 +10696,26 @@ function getSyncBridge() {
   const render = (mode, extra = {}) => {
     state = mode;
     const card = ensureDialog();
-    const title = card.querySelector('.acta-updater-title');
-    const version = card.querySelector('.acta-updater-version');
-    const notes = card.querySelector('.acta-updater-notes');
-    const track = card.querySelector('.acta-updater-track');
-    const bar = card.querySelector('.acta-updater-bar');
-    const percent = card.querySelector('.acta-updater-percent');
-    const secondary = card.querySelector('button.secondary');
-    const primary = card.querySelector('button.primary');
+    const find = selector => card.querySelector(selector);
+    const secondary = find('.acta-updater-actions .secondary');
+    const primary = find('.acta-updater-actions .primary');
+    const message = mode === 'error' ? text('failed', { detail: extra.detail || '' }) : mode === 'download' ? '' : text(mode);
 
-    title.textContent = mode === 'error' ? text('failed', { detail: extra.detail || '' }) : text('title');
-    version.textContent = mode === 'error' ? '' : (pending ? `v${pending.version}` : '');
-    notes.textContent = mode === 'ask' ? (pending?.notes || text('notesEmpty')) : (extra.message || text(mode === 'installing' ? 'installing' : 'permission'));
-    notes.hidden = mode === 'download' || mode === 'error';
-    track.hidden = mode !== 'download';
-    if (extra.percent != null) bar.style.width = `${Math.max(0, Math.min(100, extra.percent))}%`;
-    percent.textContent = extra.percentText || '';
+    card.dataset.mode = mode;
+    find('.acta-updater-title').textContent = text(mode === 'error' ? 'failedTitle' : 'title');
+    find('.acta-updater-version').textContent = pending ? versionLine(pending.version) : '';
+    find('.acta-updater-message').textContent = message;
+    find('.acta-updater-message').hidden = !message;
+    // 说明在下载期间也留着看；只在换版本时重绘，保住滚动位置。
+    const notes = find('.release-notes');
+    if (notes.dataset.version !== pending?.version) {
+      notes.dataset.version = pending?.version || '';
+      notes.innerHTML = releaseNotesHTML(pending?.notes) || `<p>${escapeHTML(text('notesEmpty'))}</p>`;
+      find('.acta-updater-notes').scrollTop = 0;
+    }
+    find('.acta-updater-progress').hidden = mode !== 'download';
+    if (extra.percent != null) find('.acta-updater-bar').style.width = `${Math.max(0, Math.min(100, extra.percent))}%`;
+    find('.acta-updater-percent').textContent = extra.percentText || '';
 
     secondary.hidden = false;
     primary.disabled = false;
@@ -10718,7 +10746,7 @@ function getSyncBridge() {
       secondary.textContent = text('close');
       secondary.onclick = () => dialog.close();
     }
-    if (typeof dialog.showModal === 'function' && !dialog.open) dialog.showModal();
+    if (typeof dialog.showModal === 'function' && !dialog.open) { dialog.showModal(); primary.focus({ preventScroll:true }); }
   };
 
   const formatSize = bytes => (bytes / 1048576).toFixed(1);
@@ -10769,7 +10797,7 @@ function getSyncBridge() {
 
   const open = updateInfo => {
     if (state === 'download' || state === 'installing') return;
-    pending = updateInfo && updateInfo.version ? { ...pending, ...updateInfo } : pending;
+    pending = updateInfo?.version ? { ...updateInfo } : pending;
     if (!pending) return;
     render('ask');
   };

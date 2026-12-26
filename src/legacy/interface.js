@@ -18,7 +18,7 @@
     noteHeadingH1Size: 32, noteHeadingH2Size: 24, noteHeadingH3Size: 19, noteBaseSize: 17, noteHeadingFont: 'serif', noteHeadingCustomFont: '', noteLineHeight: 1.6, noteParagraphGap: 1,
     noteToolbarPosition: 'bottom', noteToolbarShowLabels: false,
     oneDriveFolder: '', oneDriveLabel: '', workspaceLabel: '',
-    dataProfiles: [], activeDataProfileId: '', lanTrustLan: false, webDavServer: '', webDavUsername: '', autoSync: false, autoSyncInterval: 5, lanDiscoverable: false, listPaneWidth: 330, sidebarCollapsed: false, language: ['zh', 'zh-Hant', 'en', 'ja', 'ko', 'fr', 'de', 'es', 'ru'].includes(settings.language) ? settings.language : 'zh'
+    dataProfiles: [], activeDataProfileId: '', lanTrustLan: false, webDavServer: '', webDavUsername: '', autoSync: false, dailyBackup: true, dailyBackupLog: {}, autoSyncInterval: 5, lanDiscoverable: false, listPaneWidth: 330, sidebarCollapsed: false, language: ['zh', 'zh-Hant', 'en', 'ja', 'ko', 'fr', 'de', 'es', 'ru'].includes(settings.language) ? settings.language : 'zh'
   };
   let uiSettings = { ...defaultUISettings };
   // 进程内第一眼看到的存储原貌：启动序列自己会写设置键（applyInterfaceLanguage
@@ -51,10 +51,15 @@
   const byId = id => document.getElementById(id);
   const settingsModal = byId('settingsModal');
   const saveUISettings = () => {
-    localStorage.setItem(uiStorageKey, JSON.stringify(uiSettings));
+    // 设置写不进去（多为浏览器空间已满）不该打断正在进行的数据保存，
+    // 但要让用户知道：交给常驻提示条。
+    try { localStorage.setItem(uiStorageKey, JSON.stringify(uiSettings)); }
+    catch (error) { setTimeout(() => reportSettingsSaveFailure(error)); }
     scheduleAppDataSave();
   };
   if (migratedTodayView || migratedAppIconPreset) saveUISettings();
+  // renderer.js 的语言设置不区分简繁；更新弹窗等共用模块经此判断。
+  window.interfaceLanguageIsTraditional = () => uiSettings.language === 'zh-Hant';
   const saveRendererSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify({ ...settings, language: uiSettings.language === 'zh-Hant' ? 'zh' : uiSettings.language }));
   if (migratedTodayView || migratedStatsView) saveUISettings();
   Object.assign(dictionaries.zh, { syncTitle:'连接本地文件夹', syncCopy:'选择设备本地、局域网或系统已挂载的网络文件夹。Acta 会在其中读写清单、归类、notes 和 todos 完整数据文件夹。', download:'下载完整数据文件夹', upload:'上传完整数据文件夹', taskDoneSortHint:'按完成时间正序或倒序排列已完成的子任务', navSwapHint:'点击两个入口互换位置', navPreviewSidebarHint:'预览：点击入口切换显示与隐藏' });
@@ -519,6 +524,8 @@
     if (node.hasAttribute(attribute)) settingsAttributeEntries.push({ node, attribute, source: node.getAttribute(attribute) });
   })));
 
+  Object.assign(interfaceTranslations.en, { '每日自动备份':'Daily automatic backup', '每天首次使用时存一份，每个档案保留最近 7 份':'Saved on the first use each day; the latest 7 are kept for each profile' });
+  interfaceTranslations['zh-Hant'] = Object.assign(interfaceTranslations['zh-Hant'] || {}, { '每日自动备份':'每日自動備份', '每天首次使用时存一份，每个档案保留最近 7 份':'每天首次使用時存一份，每個檔案保留最近 7 份' });
   function applySettingsTranslation() {
     const translation = interfaceTranslations[uiSettings.language] || {};
     settingsTextEntries.forEach(entry => { entry.node.nodeValue = `${entry.leading}${translation[entry.source] || entry.source}${entry.trailing}`; });
@@ -571,22 +578,121 @@
   let autoSyncSaveTimer = null;
   let autoSyncNoticeTimer = null;
   let autoSyncBusy = false;
-  let autoSyncDirty = false;
-  let autoSyncBaseline = '';
-  let oneDriveRemoteVersion = '';
-  let oneDriveBaselineReady = false;
 
   const syncMessages = {
     zh: {
-      working:'正在同步网盘数据文件夹…', uploaded:'已将完整数据文件夹写入当前同步位置。', downloaded:'检测到网盘数据更新，已完整载入。', current:'网盘数据文件夹已是最新状态。', waiting:'自动同步已开启，等待数据变化。', disabled:'自动同步已关闭。', choose:'请先连接 WebDAV 同步位置。', connectFail:'WebDAV 连接失败：', uploadFail:'上传数据失败：', downloadFail:'下载数据失败：', connected:'网盘同步位置已连接。', manualUpload:'已上传清单、归类、notes 和 todos 完整数据文件夹。', manualDownload:'已从网盘完整下载并载入数据文件夹。', confirm:'从网盘下载会替换当前内容，是否继续？', disconnected:'已断开当前网盘同步位置。', reauthorize:'浏览器需要重新授权 OneDrive 文件夹，请重新选择。', conflict:'检测到网盘数据和当前内容均有新修改。为避免覆盖，自动同步已暂停；请先下载检查或手动上传。', invalidWebDavUrl:'请输入有效的 HTTP 或 HTTPS WebDAV 服务器地址。', webDavMissing:'请完整填写 WebDAV 服务器地址、账号和密码。', webDavConnected:'WebDAV 连接测试成功，设置已保存。', webDavStored:'已读取保存的 WebDAV 设置。', webDavCors:'浏览器阻止了跨域 WebDAV 请求。请在 WebDAV 服务器允许当前网页来源、Authorization、Depth、Content-Type 标头，并正确响应 OPTIONS 预检及 PROPFIND、MKCOL、GET、PUT、DELETE、HEAD 方法。', webDavMixedContent:'HTTPS 页面不能连接 HTTP WebDAV，请改用 HTTPS 服务器地址。', webDavNetwork:'无法连接 WebDAV 服务器，请检查地址、网络、证书和服务器状态。'
+      working:'正在同步网盘数据文件夹…', uploaded:'已将完整数据文件夹写入当前同步位置。', downloaded:'检测到网盘数据更新，已完整载入。', current:'网盘数据文件夹已是最新状态。', waiting:'自动同步已开启，等待数据变化。', disabled:'自动同步已关闭。', choose:'请先连接 WebDAV 同步位置。', connectFail:'WebDAV 连接失败：', uploadFail:'上传数据失败：', downloadFail:'下载数据失败：', connected:'网盘同步位置已连接。', manualUpload:'已上传清单、归类、notes 和 todos 完整数据文件夹。', manualDownload:'已从网盘完整下载并载入数据文件夹。', confirm:'从网盘下载会替换当前内容（替换前会先备份），是否继续？', disconnected:'已断开当前网盘同步位置。', reauthorize:'浏览器需要重新授权 OneDrive 文件夹，请重新选择。', conflict:'检测到网盘数据和当前内容均有新修改。为避免覆盖，自动同步已暂停；请先下载检查或手动上传。', invalidWebDavUrl:'请输入有效的 HTTP 或 HTTPS WebDAV 服务器地址。', webDavMissing:'请完整填写 WebDAV 服务器地址、账号和密码。', webDavConnected:'WebDAV 连接测试成功，设置已保存。', webDavStored:'已读取保存的 WebDAV 设置。', webDavCors:'浏览器阻止了跨域 WebDAV 请求。请在 WebDAV 服务器允许当前网页来源、Authorization、Depth、Content-Type 标头，并正确响应 OPTIONS 预检及 PROPFIND、MKCOL、GET、PUT、DELETE、HEAD 方法。', webDavMixedContent:'HTTPS 页面不能连接 HTTP WebDAV，请改用 HTTPS 服务器地址。', webDavNetwork:'无法连接 WebDAV 服务器，请检查地址、网络、证书和服务器状态。'
     },
     en: {
-      working:'Syncing the cloud data folder…', uploaded:'Wrote the complete data folder to the current sync location.', downloaded:'A cloud update was found and fully loaded.', current:'The cloud data folder is up to date.', waiting:'Automatic sync is on and waiting for changes.', disabled:'Automatic sync is off.', choose:'Connect the WebDAV sync location first.', connectFail:'WebDAV connection failed: ', uploadFail:'Data upload failed: ', downloadFail:'Data download failed: ', connected:'The cloud sync location is connected.', manualUpload:'Uploaded the complete manifest, classifications, notes, and todos data folder.', manualDownload:'Downloaded and loaded the complete cloud data folder.', confirm:'Downloading from cloud storage will replace the current content. Continue?', disconnected:'Disconnected the current cloud sync location.', reauthorize:'The browser needs permission again. Choose the OneDrive folder again.', conflict:'Both cloud data and current content changed. Automatic sync was paused; download to review or upload manually.', invalidWebDavUrl:'Enter a valid HTTP or HTTPS WebDAV server URL.', webDavMissing:'Enter the WebDAV server URL, account, and password.', webDavConnected:'WebDAV connection test succeeded and settings were saved.', webDavStored:'Loaded the saved WebDAV settings.', webDavCors:'The browser blocked the cross-origin WebDAV request. Allow this web origin and the Authorization, Depth, and Content-Type headers, and correctly answer the OPTIONS preflight for PROPFIND, MKCOL, GET, PUT, DELETE, and HEAD.', webDavMixedContent:'An HTTPS page cannot connect to an HTTP WebDAV server. Use an HTTPS server URL.', webDavNetwork:'Could not reach the WebDAV server. Check its URL, network, certificate, and status.'
+      working:'Syncing the cloud data folder…', uploaded:'Wrote the complete data folder to the current sync location.', downloaded:'A cloud update was found and fully loaded.', current:'The cloud data folder is up to date.', waiting:'Automatic sync is on and waiting for changes.', disabled:'Automatic sync is off.', choose:'Connect the WebDAV sync location first.', connectFail:'WebDAV connection failed: ', uploadFail:'Data upload failed: ', downloadFail:'Data download failed: ', connected:'The cloud sync location is connected.', manualUpload:'Uploaded the complete manifest, classifications, notes, and todos data folder.', manualDownload:'Downloaded and loaded the complete cloud data folder.', confirm:'Downloading from cloud storage will replace the current content (it is backed up first). Continue?', disconnected:'Disconnected the current cloud sync location.', reauthorize:'The browser needs permission again. Choose the OneDrive folder again.', conflict:'Both cloud data and current content changed. Automatic sync was paused; download to review or upload manually.', invalidWebDavUrl:'Enter a valid HTTP or HTTPS WebDAV server URL.', webDavMissing:'Enter the WebDAV server URL, account, and password.', webDavConnected:'WebDAV connection test succeeded and settings were saved.', webDavStored:'Loaded the saved WebDAV settings.', webDavCors:'The browser blocked the cross-origin WebDAV request. Allow this web origin and the Authorization, Depth, and Content-Type headers, and correctly answer the OPTIONS preflight for PROPFIND, MKCOL, GET, PUT, DELETE, and HEAD.', webDavMixedContent:'An HTTPS page cannot connect to an HTTP WebDAV server. Use an HTTPS server URL.', webDavNetwork:'Could not reach the WebDAV server. Check its URL, network, certificate, and status.'
     },
     'zh-Hant': {
-      working:'正在同步網路硬碟資料資料夾…', uploaded:'已將完整資料資料夾寫入目前同步位置。', downloaded:'偵測到網路硬碟資料更新，已完整載入。', current:'網路硬碟資料資料夾已是最新狀態。', waiting:'自動同步已開啟，等待資料變更。', disabled:'自動同步已關閉。', choose:'請先連接 WebDAV 同步位置。', connectFail:'WebDAV 連接失敗：', uploadFail:'上傳資料失敗：', downloadFail:'下載資料失敗：', connected:'網路硬碟同步位置已連接。', manualUpload:'已上傳清單、歸類、notes 和 todos 完整資料資料夾。', manualDownload:'已從網路硬碟完整下載並載入資料資料夾。', confirm:'從網路硬碟下載會取代目前內容，是否繼續？', disconnected:'已中斷目前網路硬碟同步位置。', reauthorize:'瀏覽器需要重新授權 OneDrive 資料夾，請重新選擇。', conflict:'偵測到網路硬碟資料和目前內容都有新修改。為避免覆寫，自動同步已暫停；請先下載檢查或手動上傳。', invalidWebDavUrl:'請輸入有效的 HTTP 或 HTTPS WebDAV 伺服器地址。', webDavMissing:'請完整填寫 WebDAV 伺服器地址、帳號和密碼。', webDavConnected:'WebDAV 連接測試成功，設定已儲存。', webDavStored:'已讀取儲存的 WebDAV 設定。', webDavCors:'瀏覽器封鎖了跨來源 WebDAV 請求。請在 WebDAV 伺服器允許目前網頁來源、Authorization、Depth、Content-Type 標頭，並正確回應 OPTIONS 預檢及 PROPFIND、MKCOL、GET、PUT、DELETE、HEAD 方法。', webDavMixedContent:'HTTPS 頁面不能連接 HTTP WebDAV，請改用 HTTPS 伺服器地址。', webDavNetwork:'無法連接 WebDAV 伺服器，請檢查地址、網路、憑證和伺服器狀態。'
+      working:'正在同步網路硬碟資料資料夾…', uploaded:'已將完整資料資料夾寫入目前同步位置。', downloaded:'偵測到網路硬碟資料更新，已完整載入。', current:'網路硬碟資料資料夾已是最新狀態。', waiting:'自動同步已開啟，等待資料變更。', disabled:'自動同步已關閉。', choose:'請先連接 WebDAV 同步位置。', connectFail:'WebDAV 連接失敗：', uploadFail:'上傳資料失敗：', downloadFail:'下載資料失敗：', connected:'網路硬碟同步位置已連接。', manualUpload:'已上傳清單、歸類、notes 和 todos 完整資料資料夾。', manualDownload:'已從網路硬碟完整下載並載入資料資料夾。', confirm:'從網路硬碟下載會取代目前內容（取代前會先備份），是否繼續？', disconnected:'已中斷目前網路硬碟同步位置。', reauthorize:'瀏覽器需要重新授權 OneDrive 資料夾，請重新選擇。', conflict:'偵測到網路硬碟資料和目前內容都有新修改。為避免覆寫，自動同步已暫停；請先下載檢查或手動上傳。', invalidWebDavUrl:'請輸入有效的 HTTP 或 HTTPS WebDAV 伺服器地址。', webDavMissing:'請完整填寫 WebDAV 伺服器地址、帳號和密碼。', webDavConnected:'WebDAV 連接測試成功，設定已儲存。', webDavStored:'已讀取儲存的 WebDAV 設定。', webDavCors:'瀏覽器封鎖了跨來源 WebDAV 請求。請在 WebDAV 伺服器允許目前網頁來源、Authorization、Depth、Content-Type 標頭，並正確回應 OPTIONS 預檢及 PROPFIND、MKCOL、GET、PUT、DELETE、HEAD 方法。', webDavMixedContent:'HTTPS 頁面不能連接 HTTP WebDAV，請改用 HTTPS 伺服器地址。', webDavNetwork:'無法連接 WebDAV 伺服器，請檢查地址、網路、憑證和伺服器狀態。'
     }
   };
+  // —— 内容安全相关的提示（保存失败、坏文件、同步冲突、每日备份）——
+  const safetyMessages = {
+    zh: {
+      retry:'立即重试', exportCopy:'另存一份', dismiss:'收起', saveFailTitle:'刚才的修改还没有存进去', saveFailDetail:'{0} 内容还在屏幕上，Acta 会继续自动重试；关闭前请先确认已存好，或另存一份。',
+      settingsFailTitle:'设置没有存进去', settingsFailDetail:'{0} 笔记和待办不受影响，但这次的设置改动下次打开可能会丢失。',
+      exportNotEmpty:'这个文件夹里已经有 Acta 数据，请换一个空文件夹。', exportDone:'已另存一份完整内容，可用「读取现有档案」打开。', editedMeanwhile:'读取期间有新的修改，已保留本机内容，请再试一次。',
+      dataMissing:'在 {0} 找不到原来的数据。如果保存在移动硬盘或网盘文件夹里，请先接好或等它同步完。',
+      standInName:'临时档案', openFailTitle:'档案「{0}」没有打开', openFailDetail:'{0} 原来的文件没有改动。现在新写的内容先存在「{1}」里。', reopen:'重新打开', viewProfiles:'查看档案',
+      recoveredPrefix:'已恢复：', recoveredFolder:'归类', damagedTitle:'「{0}」里有文件损坏', damagedLost:'{0} 条内容暂时读不出来（{1}），文件留在原处，没有删除。', damagedRecovered:'{0} 则笔记只剩正文，已用正文恢复，标题和归类需要重新设置。', damagedFolders:'归类名单已损坏，分组还在，名称需要重新填写。', damagedManifest:'档案清单已按现有文件重建，排列顺序可能有变化。', viewBackups:'从备份找回',
+      beforeSyncSuffix:'（同步前）', cloudCopySuffix:'（网盘）', dailyFailTitle:'今天的自动备份没有完成', dailyFailDetail:'{0}', dailyOn:'每日自动备份已开启。', dailyOff:'每日自动备份已关闭，已有的备份会保留。',
+      cloudEmpty:'网盘里还没有 Acta 数据。', cloudBrokenConfirm:'网盘里的数据读取不完整（{0}）。要用本机内容替换它吗？', syncFail:'同步没有完成：', localAhead:'本机有还没上传的修改，已保留。', cloudOtherProfile:'网盘同步跟随档案「{0}」，当前档案不会自动同步。',
+      conflictTitle:'两边的内容不一样', conflictHint:'档案「{0}」在本机和网盘上都有对方没有的修改，请选择怎么处理。', conflictPaused:'本机和网盘的内容不一样，同步已暂停，等你选择。', chooseNow:'现在选择', sideLocal:'这台设备', sideCloud:'网盘', lastEdited:'最近修改 {0}', noContent:'没有内容',
+      keepBoth:'两份都留', keepBothHint:'继续用本机内容并上传，网盘那份另存为新档案', useLocal:'用本机的', useLocalHint:'替换网盘内容，替换前先备份网盘那份', useCloud:'用网盘的', useCloudHint:'替换本机内容，替换前先备份本机这份', later:'以后再说'
+    },
+    en: {
+      retry:'Retry now', exportCopy:'Save a copy', dismiss:'Dismiss', saveFailTitle:'Your latest changes are not saved yet', saveFailDetail:'{0} They are still on screen and Acta keeps retrying. Before closing, make sure they are saved or save a copy.',
+      settingsFailTitle:'Settings were not saved', settingsFailDetail:'{0} Notes and tasks are not affected, but this settings change may be lost next time.',
+      exportNotEmpty:'This folder already contains Acta data. Choose an empty folder.', exportDone:'Saved a complete copy. Open it with “Read existing profile”.', editedMeanwhile:'You made changes while data was loading. Local content was kept; please try again.',
+      dataMissing:'The original data was not found in {0}. If it is on an external drive or a cloud folder, connect it or wait for it to finish syncing.',
+      standInName:'Temporary data', openFailTitle:'“{0}” could not be opened', openFailDetail:'{0} The original files were not changed. New content is being saved in “{1}” for now.', reopen:'Open again', viewProfiles:'View profiles',
+      recoveredPrefix:'Recovered: ', recoveredFolder:'Classification', damagedTitle:'“{0}” has damaged files', damagedLost:'{0} item(s) cannot be read right now ({1}). The files were left in place, not deleted.', damagedRecovered:'{0} note(s) were recovered from their text; titles and classifications need to be set again.', damagedFolders:'The classification list was damaged. Grouping is intact, but names need to be entered again.', damagedManifest:'The data list was rebuilt from the existing files; the order may have changed.', viewBackups:'Recover from backup',
+      beforeSyncSuffix:'(before sync)', cloudCopySuffix:'(cloud)', dailyFailTitle:'Today’s automatic backup did not finish', dailyFailDetail:'{0}', dailyOn:'Daily backup is on.', dailyOff:'Daily backup is off. Existing backups are kept.',
+      cloudEmpty:'There is no Acta data in the cloud yet.', cloudBrokenConfirm:'The cloud data could not be read completely ({0}). Replace it with the content on this device?', syncFail:'Sync did not finish: ', localAhead:'This device has changes that are not uploaded yet. They were kept.', cloudOtherProfile:'Cloud sync follows “{0}”. The current profile does not sync automatically.',
+      conflictTitle:'The two copies are different', conflictHint:'“{0}” has changes on this device and in the cloud that the other side does not have. Choose what to do.', conflictPaused:'This device and the cloud have different content. Sync is paused until you choose.', chooseNow:'Choose now', sideLocal:'This device', sideCloud:'Cloud', lastEdited:'Last edited {0}', noContent:'Empty',
+      keepBoth:'Keep both', keepBothHint:'Keep using this device’s content and upload it; the cloud copy becomes a new profile', useLocal:'Use this device', useLocalHint:'Replaces the cloud copy, which is backed up first', useCloud:'Use the cloud', useCloudHint:'Replaces the content here, which is backed up first', later:'Decide later'
+    },
+    'zh-Hant': {
+      retry:'立即重試', exportCopy:'另存一份', dismiss:'收起', saveFailTitle:'剛才的修改還沒有存進去', saveFailDetail:'{0} 內容還在畫面上，Acta 會繼續自動重試；關閉前請先確認已存好，或另存一份。',
+      settingsFailTitle:'設定沒有存進去', settingsFailDetail:'{0} 筆記和待辦不受影響，但這次的設定變更下次開啟可能會遺失。',
+      exportNotEmpty:'這個資料夾裡已經有 Acta 資料，請換一個空資料夾。', exportDone:'已另存一份完整內容，可用「讀取現有檔案」開啟。', editedMeanwhile:'讀取期間有新的修改，已保留本機內容，請再試一次。',
+      dataMissing:'在 {0} 找不到原來的資料。如果儲存在行動硬碟或網路硬碟資料夾裡，請先接好或等它同步完。',
+      standInName:'臨時檔案', openFailTitle:'檔案「{0}」沒有開啟', openFailDetail:'{0} 原來的檔案沒有變更。現在新寫的內容先存在「{1}」裡。', reopen:'重新開啟', viewProfiles:'檢視檔案',
+      recoveredPrefix:'已還原：', recoveredFolder:'歸類', damagedTitle:'「{0}」裡有檔案損壞', damagedLost:'{0} 條內容暫時讀不出來（{1}），檔案留在原處，沒有刪除。', damagedRecovered:'{0} 則筆記只剩正文，已用正文還原，標題和歸類需要重新設定。', damagedFolders:'歸類名單已損壞，分組還在，名稱需要重新填寫。', damagedManifest:'檔案清單已依現有檔案重建，排列順序可能有變化。', viewBackups:'從備份找回',
+      beforeSyncSuffix:'（同步前）', cloudCopySuffix:'（網路硬碟）', dailyFailTitle:'今天的自動備份沒有完成', dailyFailDetail:'{0}', dailyOn:'每日自動備份已開啟。', dailyOff:'每日自動備份已關閉，已有的備份會保留。',
+      cloudEmpty:'網路硬碟裡還沒有 Acta 資料。', cloudBrokenConfirm:'網路硬碟裡的資料讀取不完整（{0}）。要用本機內容取代它嗎？', syncFail:'同步沒有完成：', localAhead:'本機有還沒上傳的修改，已保留。', cloudOtherProfile:'網路硬碟同步跟隨檔案「{0}」，目前檔案不會自動同步。',
+      conflictTitle:'兩邊的內容不一樣', conflictHint:'檔案「{0}」在本機和網路硬碟上都有對方沒有的修改，請選擇怎麼處理。', conflictPaused:'本機和網路硬碟的內容不一樣，同步已暫停，等你選擇。', chooseNow:'現在選擇', sideLocal:'這台裝置', sideCloud:'網路硬碟', lastEdited:'最近修改 {0}', noContent:'沒有內容',
+      keepBoth:'兩份都留', keepBothHint:'繼續用本機內容並上傳，網路硬碟那份另存為新檔案', useLocal:'用本機的', useLocalHint:'取代網路硬碟內容，取代前先備份網路硬碟那份', useCloud:'用網路硬碟的', useCloudHint:'取代本機內容，取代前先備份本機這份', later:'以後再說'
+    }
+  };
+  const safetyText = (key, ...values) => values.reduce(
+    (text, value, index) => {
+      // 「{0} 后面还有话」的句式：系统给的原因往往没有句末标点，补上。
+      const lead = typeof value === 'string' && value && text.startsWith(`{${index}} `) && !/[。.!！?？]$/.test(String(value)) ? `${value}${uiSettings.language === 'en' ? '.' : '。'}` : String(value);
+      return text.split(`{${index}}`).join(lead);
+    },
+    (safetyMessages[uiSettings.language] || safetyMessages.zh)[key] || key
+  );
+
+  // 常驻提示条：需要用户知道或处理的事，处理完才消失（可收起）。多件事
+  // 同时发生时先显示最要紧的一件。
+  const appAlertOrder = ['save', 'open', 'cloud', 'damaged', 'backup', 'settings'];
+  const appAlerts = new Map();
+  function renderAppAlert() {
+    const node = byId('appAlert');
+    if (!node) return;
+    const kind = appAlertOrder.find(name => appAlerts.has(name));
+    node.hidden = !kind;
+    if (!kind) { node.dataset.kind = ''; node.replaceChildren(); return; }
+    const alert = appAlerts.get(kind);
+    node.dataset.kind = kind;
+    node.dataset.tone = alert.tone;
+    node.setAttribute('role', alert.tone === 'danger' ? 'alert' : 'status');
+    node.innerHTML = `<svg class="app-alert-icon"><use href="#i-info"/></svg>
+      <div class="app-alert-copy"><b>${escapeHTML(alert.title)}</b><p>${escapeHTML(alert.detail)}</p>
+      <div class="app-alert-actions">${alert.actions.map((action, index) => `<button type="button" class="settings-button${action.primary ? '' : ' secondary'}" data-alert-action="${index}">${escapeHTML(action.label)}</button>`).join('')}</div></div>
+      <button type="button" class="app-alert-close" aria-label="${escapeHTML(safetyText('dismiss'))}"><svg><use href="#i-close"/></svg></button>`;
+    node.querySelector('.app-alert-close').addEventListener('click', () => clearAppAlert(kind));
+    node.querySelectorAll('[data-alert-action]').forEach(button => button.addEventListener('click', async () => {
+      button.disabled = true;
+      try { await alert.actions[Number(button.dataset.alertAction)].run(); }
+      finally { button.disabled = false; }
+      // 只需要看一眼的提醒，点过入口就算知道了。
+      if (kind === 'damaged' && appAlerts.get(kind) === alert) clearAppAlert(kind);
+    }));
+  }
+  function setAppAlert(kind, alert) {
+    const previous = appAlerts.get(kind);
+    appAlerts.set(kind, alert);
+    // 自动重试反复失败时内容没变就不重画，避免按钮在手指下闪动。
+    if (previous?.title !== alert.title || previous?.detail !== alert.detail) renderAppAlert();
+  }
+  function clearAppAlert(kind) { if (appAlerts.delete(kind)) renderAppAlert(); }
+  function reportSettingsSaveFailure(error) {
+    setAppAlert('settings', { tone:'warning', title:safetyText('settingsFailTitle'), detail:safetyText('settingsFailDetail', error?.message || String(error)), actions:[] });
+  }
+
+  const localDayKey = (date = new Date()) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+  // 字段顺序无关的文本化与短指纹：只用来判断内容是否相同，不用于安全用途。
+  const stableText = value => JSON.stringify(value, (key, entry) => entry && typeof entry === 'object' && !Array.isArray(entry)
+    ? Object.fromEntries(Object.keys(entry).sort().map(name => [name, entry[name]])) : entry);
+  const hashText = text => {
+    let first = 0xdeadbeef;
+    let second = 0x41c6ce57;
+    for (let index = 0; index < text.length; index += 1) {
+      const code = text.charCodeAt(index);
+      first = Math.imul(first ^ code, 2654435761);
+      second = Math.imul(second ^ code, 1597334677);
+    }
+    first = Math.imul(first ^ (first >>> 16), 2246822507) ^ Math.imul(second ^ (second >>> 13), 3266489909);
+    second = Math.imul(second ^ (second >>> 16), 2246822507) ^ Math.imul(first ^ (first >>> 13), 3266489909);
+    return (second >>> 0).toString(16).padStart(8, '0') + (first >>> 0).toString(16).padStart(8, '0') + text.length.toString(16);
+  };
+
   const folderPermissionMessages = {
     zh:'浏览器需要重新授权本地文件夹，请重新选择。',
     en:'The browser needs folder permission again. Choose the local folder again.',
@@ -650,9 +756,9 @@
   Object.assign(profileMessages.zh, { deleteProfile:'删除档案', lastProfile:'至少需要保留一个数据档案。', confirmDeleteLocal:'删除“{0}”将永久移除保存在软件或浏览器本地的全部档案数据，确定继续？', confirmDeleteFolder:'从列表删除“{0}”？外部文件夹中的完整档案不会被删除。', profileDeleted:'已删除数据档案“{0}”。', readExisting:'读取现有档案', readingExisting:'正在读取现有档案…', noExistingData:'此文件夹中没有找到行记数据，请选择包含 acta-manifest.json 的文件夹。', imported:'已读取并打开“{0}”。', overwriteActaWarn:'此文件夹已包含行记数据。创建空白档案将覆盖并清除其中的现有数据，是否继续？', overwriteFolderWarn:'此文件夹不是空文件夹。创建空白档案将在此文件夹中写入新的行记数据，是否继续？', refreshData:'刷新行记数据', refreshingData:'正在刷新行记数据…', dataRefreshed:'已刷新「{0}」。', refreshNoData:'还没有已保存的数据文件，保留当前内容。', loadingProfile:'正在加载「{0}」…' });
   Object.assign(profileMessages.en, { deleteProfile:'Delete profile', lastProfile:'At least one data profile must remain.', confirmDeleteLocal:'Deleting “{0}” permanently removes all profile data stored inside Acta or the browser. Continue?', confirmDeleteFolder:'Remove “{0}” from the list? The complete profile in its external folder will not be deleted.', profileDeleted:'Deleted the data profile “{0}”.', readExisting:'Read existing profile', readingExisting:'Reading existing profile…', noExistingData:'No Acta data was found in this folder. Choose a folder that contains acta-manifest.json.', imported:'Read and opened “{0}”.', overwriteActaWarn:'This folder already contains Acta data. Creating a blank profile will overwrite and clear its existing data. Continue?', overwriteFolderWarn:'This folder is not empty. Creating a blank profile will write new Acta data into it. Continue?', refreshData:'Refresh Acta data', refreshingData:'Refreshing Acta data…', dataRefreshed:'Refreshed “{0}”.', refreshNoData:'No saved data file yet; keeping the current content.', loadingProfile:'Loading “{0}”…' });
   Object.assign(profileMessages['zh-Hant'], { deleteProfile:'刪除檔案', lastProfile:'至少需要保留一個資料檔案。', confirmDeleteLocal:'刪除「{0}」將永久移除儲存在軟體或瀏覽器本機的全部檔案資料，確定繼續？', confirmDeleteFolder:'從清單刪除「{0}」？外部資料夾中的完整檔案不會被刪除。', profileDeleted:'已刪除資料檔案「{0}」。', readExisting:'讀取現有檔案', readingExisting:'正在讀取現有檔案…', noExistingData:'此資料夾中沒有找到行記資料，請選擇包含 acta-manifest.json 的資料夾。', imported:'已讀取並開啟「{0}」。', overwriteActaWarn:'此資料夾已包含行記資料。建立空白檔案將覆蓋並清除其中的現有資料，是否繼續？', overwriteFolderWarn:'此資料夾不是空資料夾。建立空白檔案將在此資料夾中寫入新的行記資料，是否繼續？', refreshData:'重新整理行記資料', refreshingData:'正在重新整理行記資料…', dataRefreshed:'已重新整理「{0}」。', refreshNoData:'尚未有已保存的資料檔案，保留目前內容。', loadingProfile:'正在載入「{0}」…' });
-  Object.assign(profileMessages.zh, { backupManager:'备份管理', backupManagerSubtitle:'同步覆盖前的自动备份都保存在软件数据文件夹中，可随时恢复', backupEmpty:'还没有可恢复的备份。同步覆盖、恢复数据前都会先自动备份一份。', backupUnavailable:'当前平台不支持备份管理。', backupStats:'{0} 则笔记 {1} 个待办 {2} 块计划板', restoreBackup:'恢复', backupSelectAll:'全选', backupDeleteSelected:'删除所选', backupOpenFolder:'打开备份文件夹', backupDeleteConfirm:'确定删除所选的 {0} 份备份吗？删除后无法恢复。', backupDeleted:'已删除 {0} 份备份。', backupBeforeRestore:'正在备份当前数据…', readingBackup:'正在读取备份…', restoreDialogTitle:'恢复备份', restoreDialogHint:'确认后会先自动备份当前数据，再写入所选备份的内容。', restoreCurrentTitle:'将被替换的数据', restoreBackupSideTitle:'将恢复的数据', backupRestored:'已恢复备份「{0}」。', restoreBackupFailed:'恢复失败：' });
-  Object.assign(profileMessages.en, { backupManager:'Backup manager', backupManagerSubtitle:'Automatic backups created before sync overwrites live in the Acta data folder and can be restored anytime.', backupEmpty:'No backups to restore yet. A backup is created automatically before every sync overwrite or restore.', backupUnavailable:'Backup management is not available on this platform.', backupStats:'{0} notes {1} tasks {2} boards', restoreBackup:'Restore', backupSelectAll:'Select all', backupDeleteSelected:'Delete selected', backupOpenFolder:'Open backups folder', backupDeleteConfirm:'Delete the {0} selected backups? This cannot be undone.', backupDeleted:'Deleted {0} backups.', backupBeforeRestore:'Backing up current data…', readingBackup:'Reading the backup…', restoreDialogTitle:'Restore backup', restoreDialogHint:'The current data is backed up automatically first, then the selected backup is written in. Review both sides before confirming.', restoreCurrentTitle:'Will be replaced', restoreBackupSideTitle:'Will be restored', backupRestored:'Restored the backup “{0}”.', restoreBackupFailed:'Restore failed: ' });
-  Object.assign(profileMessages['zh-Hant'], { backupManager:'備份管理', backupManagerSubtitle:'同步覆寫前的自動備份都儲存在軟體資料資料夾中，可隨時還原', backupEmpty:'還沒有可還原的備份。同步覆寫、還原資料前都會先自動備份一份。', backupUnavailable:'目前平台不支援備份管理。', backupStats:'{0} 則筆記 {1} 個待辦 {2} 塊計劃板', restoreBackup:'還原', backupSelectAll:'全選', backupDeleteSelected:'刪除所選', backupOpenFolder:'開啟備份資料夾', backupDeleteConfirm:'確定刪除所選的 {0} 份備份嗎？刪除後無法復原。', backupDeleted:'已刪除 {0} 份備份。', backupBeforeRestore:'正在備份目前資料…', readingBackup:'正在讀取備份…', restoreDialogTitle:'還原備份', restoreDialogHint:'確認後會先自動備份目前資料，再寫入所選備份的內容。', restoreCurrentTitle:'將被替換的資料', restoreBackupSideTitle:'將還原的資料', backupRestored:'已還原備份「{0}」。', restoreBackupFailed:'還原失敗：' });
+  Object.assign(profileMessages.zh, { backupManager:'备份管理', backupManagerSubtitle:'每日备份和覆盖前的备份都保存在软件数据文件夹中，可随时恢复', backupEmpty:'还没有可恢复的备份。每天会自动备份一份，同步覆盖和恢复数据前也会先备份。', backupUnavailable:'当前平台不支持备份管理。', backupStats:'{0} 则笔记 {1} 个待办 {2} 块计划板', restoreBackup:'恢复', backupSelectAll:'全选', backupDeleteSelected:'删除所选', backupOpenFolder:'打开备份文件夹', backupDeleteConfirm:'确定删除所选的 {0} 份备份吗？删除后无法恢复。', backupDeleted:'已删除 {0} 份备份。', backupBeforeRestore:'正在备份当前数据…', readingBackup:'正在读取备份…', restoreDialogTitle:'恢复备份', restoreDialogHint:'确认后会先自动备份当前数据，再写入所选备份的内容。', restoreCurrentTitle:'将被替换的数据', restoreBackupSideTitle:'将恢复的数据', backupRestored:'已恢复备份「{0}」。', restoreBackupFailed:'恢复失败：' });
+  Object.assign(profileMessages.en, { backupManager:'Backup manager', backupManagerSubtitle:'Daily backups and backups made before overwrites live in the Acta data folder and can be restored anytime.', backupEmpty:'No backups to restore yet. Acta backs up once a day, and before every sync overwrite or restore.', backupUnavailable:'Backup management is not available on this platform.', backupStats:'{0} notes {1} tasks {2} boards', restoreBackup:'Restore', backupSelectAll:'Select all', backupDeleteSelected:'Delete selected', backupOpenFolder:'Open backups folder', backupDeleteConfirm:'Delete the {0} selected backups? This cannot be undone.', backupDeleted:'Deleted {0} backups.', backupBeforeRestore:'Backing up current data…', readingBackup:'Reading the backup…', restoreDialogTitle:'Restore backup', restoreDialogHint:'The current data is backed up automatically first, then the selected backup is written in. Review both sides before confirming.', restoreCurrentTitle:'Will be replaced', restoreBackupSideTitle:'Will be restored', backupRestored:'Restored the backup “{0}”.', restoreBackupFailed:'Restore failed: ' });
+  Object.assign(profileMessages['zh-Hant'], { backupManager:'備份管理', backupManagerSubtitle:'每日備份和覆寫前的備份都儲存在軟體資料資料夾中，可隨時還原', backupEmpty:'還沒有可還原的備份。每天會自動備份一份，同步覆寫和還原資料前也會先備份。', backupUnavailable:'目前平台不支援備份管理。', backupStats:'{0} 則筆記 {1} 個待辦 {2} 塊計劃板', restoreBackup:'還原', backupSelectAll:'全選', backupDeleteSelected:'刪除所選', backupOpenFolder:'開啟備份資料夾', backupDeleteConfirm:'確定刪除所選的 {0} 份備份嗎？刪除後無法復原。', backupDeleted:'已刪除 {0} 份備份。', backupBeforeRestore:'正在備份目前資料…', readingBackup:'正在讀取備份…', restoreDialogTitle:'還原備份', restoreDialogHint:'確認後會先自動備份目前資料，再寫入所選備份的內容。', restoreCurrentTitle:'將被替換的資料', restoreBackupSideTitle:'將還原的資料', backupRestored:'已還原備份「{0}」。', restoreBackupFailed:'還原失敗：' });
   // 立即备份（行记数据 → 立即备份）：备份管理里同时存在自动备份与手动备份。
   Object.assign(profileMessages.zh, { backupNowTitle:'立即备份', backupNowHint:'选择要备份的行记数据范围。', backupScopeCurrent:'仅当前档案', backupScopeSpecific:'指定档案', backupScopeAll:'全面备份', backupNowStart:'开始备份', backupNowCurrentDesc:'将备份当前档案「{0}」。', backupNowSpecificDesc:'将备份档案「{0}」。', backupNowAllDesc:'将备份全部 {0} 个行记数据档案。', backupAllDone:'已备份 {0} 个行记数据档案。', backupAllPartial:'已备份 {0} 个行记数据档案，{1} 个失败。', createBackup:'立即备份', creatingBackup:'正在创建备份…', backupCreated:'已创建备份「{0}」。', createBackupFailed:'备份失败：', backupManagerSubtitle:'同步覆盖前的自动备份与手动创建的备份都保存在软件数据文件夹中，可随时恢复', backupEmpty:'还没有可恢复的备份。同步覆盖、恢复数据前会自动备份一份，也可以随时手动备份。' });
   Object.assign(profileMessages.en, { backupNowTitle:'Back up now', backupNowHint:'Choose what to back up.', backupScopeCurrent:'Current data', backupScopeSpecific:'Specific data', backupScopeAll:'Everything', backupNowStart:'Start backup', backupNowCurrentDesc:'Backs up the current profile “{0}”.', backupNowSpecificDesc:'Backs up the profile “{0}”.', backupNowAllDesc:'Backs up all {0} profiles.', backupAllDone:'Backed up {0} profiles.', backupAllPartial:'Backed up {0} profiles; {1} failed.', createBackup:'Back up now', creatingBackup:'Creating a backup…', backupCreated:'Created the backup “{0}”.', createBackupFailed:'Backup failed: ', backupManagerSubtitle:'Automatic backups from sync overwrites and manual backups live in the Acta data folder and can be restored anytime.', backupEmpty:'No backups to restore yet. One is created automatically before sync overwrites, and you can back up anytime.' });
@@ -3199,7 +3305,6 @@
     if (!hold) autoSyncNoticeTimer = setTimeout(() => notice.classList.remove('show'), state === 'error' ? 5200 : 3200);
   }
 
-  const librarySignature = (snapshot = library) => JSON.stringify(snapshot);
 
   function openHandleDatabase() {
     return new Promise((resolve, reject) => {
@@ -3301,7 +3406,7 @@
       boardFiles,
       notes,
       todos,
-      history: { format:'acta-history', version:1, entries: currentProfileHistory() }
+      history: { format:'acta-history', version:1, entries: historyForSnapshot(librarySnapshot) }
     };
   }
 
@@ -3327,6 +3432,104 @@
     try { localStorage.removeItem(legacyHistoryFile); } catch { /* 无此键时忽略 */ }
     window.__actaHistoryBridge?.apply?.(next);
   };
+
+  // 读取一份档案不等于切换到它（备份、复制、冲突检查都会读非当前档案）：
+  // 载入的历史先挂在快照上，由 replaceLibrary 真正换入时才灌回运行时；
+  // 保存非当前档案的快照时也用它自己的历史，而不是当前档案的。
+  const snapshotHistory = new WeakMap();
+  const attachHistory = (snapshot, entries) => {
+    snapshotHistory.set(snapshot, Array.isArray(entries) ? entries : []);
+    return snapshot;
+  };
+  const historyForSnapshot = snapshot => snapshotHistory.get(snapshot) || currentProfileHistory();
+
+  // —— 档案体检：单个文件读不出来时，其余内容照常可用 ——
+  // 规则：读不出来的文件不删除、清单里继续登记，文件修好或晚到后会自动
+  // 回来；笔记只坏了配置、正文还在时，用正文重建。每个文件夹的体检结果
+  // 记在 folderHealth，保存时据此保留这些条目。
+  const folderHealth = new Map();
+  const isRecord = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  function salvagePortableBundle(payload) {
+    const files = payload.files || {};
+    const manifest = { ...files[dataManifestFile] };
+    const noteFiles = { ...files[notesDirectoryName] };
+    const todoFiles = files[todosDirectoryName] || {};
+    const boardFiles = files[boardsDirectoryName] || {};
+    const missing = new Set(payload.missing || []);
+    const health = { damaged:new Set(payload.damaged || []), lost:[], recovered:[], skippedFiles:new Set(), keep:{ notes:[], todos:[], boardFiles:[] } };
+    const skip = (collection, entry, names, title = '') => {
+      health.keep[collection].push(entry);
+      names.filter(Boolean).forEach(name => health.skippedFiles.add(name));
+      if (!names.some(name => health.damaged.has(name))) health.damaged.add(names.find(Boolean) || '');
+      health.lost.push(title || names.find(Boolean) || '');
+    };
+    const validItem = (document, type) => {
+      const item = document?.item || document;
+      return isRecord(item) && item.type === type && item.id ? item : null;
+    };
+    manifest.notes = (manifest.notes || []).filter(entry => {
+      if (!entry.config || !entry.markdown) {
+        if (validItem(noteFiles[entry.file], 'note')) return true;
+        skip('notes', entry, [entry.file]);
+        return false;
+      }
+      const item = validItem(noteFiles[entry.config], 'note');
+      const body = noteFiles[entry.markdown];
+      if (item && typeof body === 'string') return true;
+      // 正文缺失时绝不能当成空正文读进来——下一次保存就会把它坐实。
+      if (typeof body !== 'string' || !body.trim() || missing.has(entry.config)) {
+        skip('notes', entry, [entry.config, entry.markdown], item?.title);
+        return false;
+      }
+      const encoded = String(entry.config).replace(/^item-|\.json$/g, '');
+      let id = entry.id || '';
+      if (!id) {
+        try { id = new TextDecoder().decode(Uint8Array.from(encoded.match(/../g) || [], pair => parseInt(pair, 16))); } catch { id = ''; }
+      }
+      const heading = body.split('\n').map(line => line.replace(/^[#>*\-\s]+/, '').trim()).find(Boolean) || '';
+      const title = `${safetyText('recoveredPrefix')}${heading.slice(0, 40)}`;
+      noteFiles[entry.config] = { item:{ id:id || uid(), type:'note', title, folderId:'', updatedAt:entry.updatedAt || new Date().toISOString() } };
+      health.damaged.add(entry.config);
+      health.recovered.push(title);
+      return true;
+    });
+    manifest.todos = (manifest.todos || []).filter(entry => {
+      if (validItem(todoFiles[entry.file], 'todo')) return true;
+      skip('todos', entry, [entry.file]);
+      return false;
+    });
+    if (Number(manifest.version) >= dataFolderVersion) {
+      manifest.boardFiles = (manifest.boardFiles || []).filter(entry => {
+        const board = boardFiles[entry.file]?.board || boardFiles[entry.file];
+        if (isRecord(board) && board.id) return true;
+        skip('boardFiles', entry, [entry.file]);
+        return false;
+      });
+    }
+    let classifications = files[classificationsFile];
+    if (health.damaged.has(classificationsFile)) {
+      // 归类名单坏了：按条目里记录的归类编号补出占位归类，分组关系不丢。
+      const ids = new Set([...Object.values(noteFiles), ...Object.values(todoFiles)]
+        .map(document => (document?.item || document)?.folderId).filter(id => typeof id === 'string' && id));
+      classifications = { format:'acta-classifications', version:1, folders:[...ids].map((id, index) => ({ id, name:`${safetyText('recoveredFolder')} ${index + 1}` })) };
+    }
+    health.damaged.delete('');
+    return {
+      health: health.damaged.size ? health : null,
+      payload: { ...payload, files: { ...files, [dataManifestFile]:manifest, [notesDirectoryName]:noteFiles, [classificationsFile]:classifications } }
+    };
+  }
+
+  // 保存时把读不出来的条目继续登记在清单里（同 id 已有新内容的除外）。
+  function keepDamagedEntries(manifest, health) {
+    if (!health) return [];
+    const ids = new Set(manifest.itemOrder || []);
+    ['notes', 'todos', 'boardFiles'].forEach(collection => {
+      const present = new Set(manifest[collection].map(entry => entry.file || entry.config));
+      manifest[collection] = [...manifest[collection], ...health.keep[collection].filter(entry => !ids.has(entry.id) && !present.has(entry.file || entry.config))];
+    });
+    return [...health.skippedFiles];
+  }
 
   function libraryFromDataFolderDocuments(documents) {
     const { manifest, classifications, notes = [], todos = [], boards } = documents || {};
@@ -3363,9 +3566,11 @@
     return clearLegacyTags(normalizeLibrary(restored));
   }
 
-  function createPortableDataFolderBundle(librarySnapshot) {
+  function createPortableDataFolderBundle(librarySnapshot, health = null) {
     const documents = createDataFolderDocuments(librarySnapshot);
+    const skippedFiles = keepDamagedEntries(documents.manifest, health);
     return {
+      ...(skippedFiles.length ? { skippedFiles } : {}),
       format:'acta-data-folder-bundle', version:dataFolderVersion,
       files: {
         [dataManifestFile]: documents.manifest,
@@ -3380,6 +3585,7 @@
 
   function parsePortableDataFolderBundle(payload) {
     if (payload?.format !== 'acta-data-folder-bundle') return parseLibraryPayload(payload);
+    if (payload.damaged?.length) ({ payload } = salvagePortableBundle(payload));
     const files = payload.files || {};
     const manifest = files[dataManifestFile];
     const noteFiles = files[notesDirectoryName] || {};
@@ -3397,8 +3603,7 @@
     } else {
       boards = files[boardsFile];
     }
-    applyProfileHistory(files[historyFile]?.entries);
-    return libraryFromDataFolderDocuments({
+    return attachHistory(libraryFromDataFolderDocuments({
       manifest,
       classifications:files[classificationsFile],
       boards,
@@ -3406,7 +3611,7 @@
         ? { config:noteFiles[entry.config], markdown:noteFiles[entry.markdown] ?? '' }
         : noteFiles[entry.file]),
       todos:(manifest?.todos || []).map(entry => todoFiles[entry.file])
-    });
+    }), files[historyFile]?.entries);
   }
 
   async function writeJSONFile(directory, name, value) {
@@ -3434,17 +3639,25 @@
     return (await fileHandle.getFile()).text();
   }
 
-  async function removeStaleItemFiles(directory, expectedFiles) {
+  // 只清理上一份清单登记过、且不在保留名单里的文件：认不出的、晚到的、
+  // 读不出来的文件都留在原处。
+  async function removeStaleItemFiles(directory, expectedFiles, removable) {
     if (!directory.entries || !directory.removeEntry) return;
+    const stale = [];
     for await (const [name, entry] of directory.entries()) {
-      if (entry.kind === 'file' && /^(?:item|board)-[A-Za-z0-9-]+\.(?:json|md)$/i.test(name) && !expectedFiles.has(name)) {
-        await directory.removeEntry(name);
-      }
+      if (entry.kind === 'file' && /^(?:item|board)-[A-Za-z0-9-]+\.(?:json|md)$/i.test(name) && !expectedFiles.has(name) && removable.has(name)) stale.push(name);
     }
+    for (const name of stale) await directory.removeEntry(name);
   }
 
-  async function saveDataFolder(handle, librarySnapshot) {
+  async function saveDataFolder(handle, librarySnapshot, health = null) {
     const documents = createDataFolderDocuments(librarySnapshot);
+    const skippedFiles = keepDamagedEntries(documents.manifest, health);
+    const previous = await readJSONFile(handle, dataManifestFile).catch(() => null);
+    const removable = new Set(['notes', 'todos', 'boardFiles']
+      .flatMap(collection => Array.isArray(previous?.[collection]) ? previous[collection] : [])
+      .flatMap(entry => [entry.config, entry.markdown, entry.file]).filter(Boolean));
+    skippedFiles.forEach(name => removable.delete(name));
     const notesDirectory = await handle.getDirectoryHandle(notesDirectoryName, { create:true });
     const todosDirectory = await handle.getDirectoryHandle(todosDirectoryName, { create:true });
     const boardsDirectory = await handle.getDirectoryHandle(boardsDirectoryName, { create:true });
@@ -3459,11 +3672,13 @@
     await writeJSONFile(handle, classificationsFile, documents.classifications);
     await writeJSONFile(handle, historyFile, documents.history);
     await writeJSONFile(handle, dataManifestFile, documents.manifest);
-    await removeStaleItemFiles(notesDirectory, new Set(documents.notes.flatMap(entry => [entry.configFile, entry.markdownFile])));
-    await removeStaleItemFiles(todosDirectory, new Set(documents.todos.map(entry => entry.file)));
-    await removeStaleItemFiles(boardsDirectory, new Set(documents.boardFiles.map(entry => entry.file)));
+    await removeStaleItemFiles(notesDirectory, new Set(documents.notes.flatMap(entry => [entry.configFile, entry.markdownFile])), removable);
+    await removeStaleItemFiles(todosDirectory, new Set(documents.todos.map(entry => entry.file)), removable);
+    await removeStaleItemFiles(boardsDirectory, new Set(documents.boardFiles.map(entry => entry.file)), removable);
   }
 
+  // 网页版直接读写的文件夹：先读成与客户端相同的数据包再统一解析，坏文件
+  // 的处理规则因此完全一致。返回 { library, health }。
   async function loadDataFolder(handle) {
     let manifest;
     try {
@@ -3473,44 +3688,70 @@
       const legacyPayload = await readJSONFile(handle, legacyLibraryFile);
       const legacyLibrary = parseLibraryPayload(legacyPayload);
       await saveDataFolder(handle, legacyLibrary);
-      return legacyLibrary;
+      return { library:legacyLibrary, health:null };
     }
-    const classifications = await readJSONFile(handle, manifest.classifications || classificationsFile);
-    const notesDirectory = await handle.getDirectoryHandle(notesDirectoryName);
-    const todosDirectory = await handle.getDirectoryHandle(todosDirectoryName);
-    const notes = await Promise.all((manifest.notes || []).map(entry => entry.config && entry.markdown
-      ? Promise.all([readJSONFile(notesDirectory, entry.config), readTextFile(notesDirectory, entry.markdown)]).then(([config, markdown]) => ({ config, markdown }))
-      : readJSONFile(notesDirectory, entry.file)));
-    const todos = await Promise.all((manifest.todos || []).map(entry => readJSONFile(todosDirectory, entry.file)));
-    let boards;
+    const damaged = [];
+    const missing = [];
+    const tolerate = async (name, task) => {
+      try { return await task(); }
+      catch (error) {
+        if (error?.name === 'NotFoundError') missing.push(name);
+        else if (!(error instanceof SyntaxError)) throw error;
+        damaged.push(name);
+        return undefined;
+      }
+    };
+    const directoryFor = async name => {
+      try { return await handle.getDirectoryHandle(name); }
+      catch (error) { if (error?.name !== 'NotFoundError') throw error; return null; }
+    };
+    const readAll = async (directoryName, names) => {
+      const directory = await directoryFor(directoryName);
+      const result = {};
+      await Promise.all(names.filter(Boolean).map(async name => {
+        const value = await tolerate(name, () => {
+          if (!directory) throw Object.assign(new Error(name), { name:'NotFoundError' });
+          return /\.md$/i.test(name) ? readTextFile(directory, name) : readJSONFile(directory, name);
+        });
+        if (value !== undefined) result[name] = value;
+      }));
+      return result;
+    };
+    const files = { [dataManifestFile]:manifest };
+    files[classificationsFile] = await tolerate(classificationsFile, () => readJSONFile(handle, manifest.classifications || classificationsFile));
+    files[notesDirectoryName] = await readAll(notesDirectoryName, (manifest.notes || []).flatMap(entry => entry.config && entry.markdown ? [entry.config, entry.markdown] : [entry.file]));
+    files[todosDirectoryName] = await readAll(todosDirectoryName, (manifest.todos || []).map(entry => entry.file));
     if (Number(manifest.version) >= dataFolderVersion) {
       // v5 起按 manifest.boardFiles 清单从 boards/ 目录逐板读取。
-      const boardsDirectory = await handle.getDirectoryHandle(boardsDirectoryName);
-      const boardDocuments = await Promise.all((manifest.boardFiles || []).map(entry => readJSONFile(boardsDirectory, entry.file)));
-      boards = { format:'acta-boards', version:1, boards:boardDocuments.map(document => document?.board || document) };
+      files[boardsDirectoryName] = await readAll(boardsDirectoryName, (manifest.boardFiles || []).map(entry => entry.file));
     } else {
-      try { boards = await readJSONFile(handle, manifest.boards || boardsFile); }
+      try { files[boardsFile] = await readJSONFile(handle, manifest.boards || boardsFile); }
       catch (error) { if (error?.name !== 'NotFoundError') throw error; }
     }
-    let history;
-    try { history = await readJSONFile(handle, manifest.history || historyFile); }
-    catch (error) { if (error?.name !== 'NotFoundError') throw error; }
-    applyProfileHistory(history?.entries);
-    const loadedLibrary = libraryFromDataFolderDocuments({ manifest, classifications, notes, todos, boards });
+    // 操作历史读不出来不影响内容。
+    files[historyFile] = await readJSONFile(handle, manifest.history || historyFile).catch(() => undefined);
+    const { payload, health } = salvagePortableBundle({ format:'acta-data-folder-bundle', version:Number(manifest.version), files, damaged, missing });
+    delete payload.damaged;
+    const loadedLibrary = parsePortableDataFolderBundle(payload);
     // v4 及更早的档案没有 boards/ 目录：首次读取后立即补写，把计划板
     // 迁移为逐板文件，并清掉旧位置的 boards.json。
     if (Number(manifest.version) < dataFolderVersion) {
-      await saveDataFolder(handle, loadedLibrary);
+      await saveDataFolder(handle, loadedLibrary, health);
       try { await handle.removeEntry(boardsFile); } catch { /* 旧档案本就没有该文件 */ }
     }
-    return loadedLibrary;
+    return { library:loadedLibrary, health };
   }
 
   function createWebFolderAdapter(handle, kind) {
     return {
       kind: 'web', handle, label: handle.name || uiText('localFolder'),
-      save: librarySnapshot => saveDataFolder(handle, librarySnapshot),
-      load: () => loadDataFolder(handle),
+      health: () => folderHealth.get(handle) || null,
+      save: librarySnapshot => saveDataFolder(handle, librarySnapshot, folderHealth.get(handle)),
+      load: async () => {
+        const { library:loadedLibrary, health } = await loadDataFolder(handle);
+        folderHealth.set(handle, health);
+        return loadedLibrary;
+      },
       version: async () => {
         try {
           const file = await (await handle.getFileHandle(dataManifestFile)).getFile();
@@ -3526,15 +3767,22 @@
   function createNativeFolderAdapter(folder, bridge, label = folder) {
     return {
       kind: 'native', folder, label,
-      save: librarySnapshot => bridge.uploadLibrary(folder, createPortableDataFolderBundle(librarySnapshot)),
+      health: () => folderHealth.get(folder) || null,
+      save: librarySnapshot => bridge.uploadLibrary(folder, createPortableDataFolderBundle(librarySnapshot, folderHealth.get(folder))),
       load: async () => {
-        const payload = (await bridge.downloadLibrary(folder)).library;
+        let payload = (await bridge.downloadLibrary(folder)).library;
+        let health = null;
+        if (payload?.format === 'acta-data-folder-bundle' && isRecord(payload.files?.[dataManifestFile])) {
+          ({ payload, health } = salvagePortableBundle(payload));
+          delete payload.damaged;
+        }
         const loadedLibrary = parsePortableDataFolderBundle(payload);
+        folderHealth.set(folder, health);
         // v3 及更早的档案没有计划板文件：读进来后立刻回写一次，档案升到 v4。
         if (payload?.format !== 'acta-data-folder-bundle'
           || Number(payload.version) < dataFolderVersion
           || Number(payload?.files?.[dataManifestFile]?.version) < dataFolderVersion) {
-          await bridge.uploadLibrary(folder, createPortableDataFolderBundle(loadedLibrary));
+          await bridge.uploadLibrary(folder, createPortableDataFolderBundle(loadedLibrary, health));
         }
         return loadedLibrary;
       },
@@ -3549,7 +3797,8 @@
   const createBlankLibrary = () => {
     const blank = createDefaultLibrary();
     blank.items = [];
-    return clearLegacyTags(normalizeLibrary(blank));
+    // 空白档案从空的操作历史开始，不沿用当前档案的。
+    return attachHistory(clearLegacyTags(normalizeLibrary(blank)), []);
   };
 
   function localProfileLocation() {
@@ -3562,10 +3811,13 @@
     return {
       kind:'local', label:localProfileLocation(), profile,
       save:async librarySnapshot => {
-        const history = { format:'acta-history', version:1, entries:currentProfileHistory() };
+        const history = { format:'acta-history', version:1, entries:historyForSnapshot(librarySnapshot) };
+        const storeHistory = entries => localStorage.setItem(profileHistoryStorageKey(profile.id), JSON.stringify({ ...history, entries }));
         try {
           localStorage.setItem(profileLibraryStorageKey(profile.id), JSON.stringify(clearLegacyTags(JSON.parse(JSON.stringify(librarySnapshot)))));
-          localStorage.setItem(profileHistoryStorageKey(profile.id), JSON.stringify(history));
+          // 内容已经存好；空间不够时先缩短操作历史，不把它算作保存失败。
+          try { storeHistory(history.entries); }
+          catch { try { storeHistory(history.entries.slice(0, 40)); } catch { /* 历史保留上一次的 */ } }
         }
         catch (error) {
           if (error?.name === 'QuotaExceededError' || error?.code === 22) throw new Error(profileText('localQuota'));
@@ -3581,8 +3833,7 @@
         }
         let history;
         try { history = JSON.parse(localStorage.getItem(profileHistoryStorageKey(profile.id)) || 'null'); } catch { history = null; }
-        applyProfileHistory(history?.entries);
-        return parseLibraryPayload(raw);
+        return attachHistory(parseLibraryPayload(raw), history?.entries);
       },
       version:async () => profile.updatedAt || ''
     };
@@ -3817,16 +4068,17 @@
       let history;
       try { history = await readJSON(manifest.history || historyFile); }
       catch (error) { if (error.status !== 404) throw error; }
-      applyProfileHistory(history?.entries);
-      const loadedLibrary = libraryFromDataFolderDocuments({ manifest, classifications, notes, todos, boards });
+      const loadedLibrary = attachHistory(libraryFromDataFolderDocuments({ manifest, classifications, notes, todos, boards }), history?.entries);
       if (Number(manifest.version) < dataFolderVersion) await save(loadedLibrary);
       return loadedLibrary;
     }
 
+    // '' 表示网盘上还没有数据；'present' 表示有数据但服务器不提供版本标记，
+    // 调用方须读内容比对，不能当作没变化。
     async function version() {
       try {
         const { response } = await request(dataManifestFile, { method:'HEAD' });
-        return response.headers.get('ETag') || response.headers.get('Last-Modified') || response.headers.get('Content-Length') || '';
+        return response.headers.get('ETag') || response.headers.get('Last-Modified') || 'present';
       } catch (error) {
         if (error.status === 404) return '';
         throw error;
@@ -3878,6 +4130,13 @@
   // 旧设备推来的同步包）时，保留当前内存里的板子，并让下一次保存把它们
   // 写进档案——「读一次旧档案」不再等于「计划板全部清空」。
   let boardsCarriedFromLegacySource = false;
+  // 每次编辑或换入数据都递增：耗时的下载 / 备份结束时据此发现「这期间又有
+  // 新内容」，不拿旧结果覆盖。
+  let libraryRevision = 0;
+  // 有编辑还没有成功写进档案（含等待中的 320 毫秒与失败后的重试期）。
+  let workspaceDirty = false;
+  let workspaceSaveError = null;
+  let workspaceRetryTimer = null;
 
   function replaceLibrary(nextLibrary, options = {}) {
     const next = clearLegacyTags(normalizeLibrary(nextLibrary));
@@ -3892,6 +4151,8 @@
       }
     }
     library = next;
+    libraryRevision += 1;
+    if (snapshotHistory.has(nextLibrary)) applyProfileHistory(snapshotHistory.get(nextLibrary));
     statsSelection.clear();
     // 换了一份数据不等于选中了内容：保持空态，等用户自己点开。
     selectedId = null;
@@ -4006,9 +4267,37 @@
     return { empty:true, hasActaData:false, sample:[] };
   }
 
+  // 不能选文件夹的浏览器：导出是单个 .json，这里负责把它读回来。
+  async function importEmergencyCopy(status) {
+    const file = await new Promise(resolve => {
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = '.json,application/json';
+      input.addEventListener('change', () => resolve(input.files?.[0] || null), { once:true });
+      input.addEventListener('cancel', () => resolve(null), { once:true });
+      input.click();
+    });
+    if (!file) return;
+    const snapshot = parsePortableDataFolderBundle(JSON.parse(await file.text()));
+    const profile = await saveSnapshotAsProfile(snapshot, file.name.replace(/\.json$/i, ''));
+    await activateDataProfile(profile.id, { notify:false });
+    setStatus(status, profileText('imported', profile.name), 'success');
+  }
+
+  async function saveSnapshotAsProfile(snapshot, baseName) {
+    const profile = { id:uid(), name:uniqueProfileName(baseName), storage:'local', label:localProfileLocation(), noteCount:0, todoCount:0, createdAt:new Date().toISOString(), updatedAt:new Date().toISOString() };
+    profileStats(profile, snapshot);
+    await createLocalProfileAdapter(profile).save(snapshot);
+    dataProfiles.push(profile);
+    saveDataProfileRegistry();
+    renderDataProfiles();
+    return profile;
+  }
+
   async function readExistingProfile() {
     const status = byId('workspaceStatus');
     try {
+      if (!getSyncBridge() && !window.showDirectoryPicker) { await importEmergencyCopy(status); return; }
       setStatus(status, profileText('readingExisting'), '');
       const profileId = uid();
       const handleKey = `profile:${profileId}`;
@@ -4099,8 +4388,13 @@
     const adapter = workspaceAdapter;
     if (!profile || !adapter) throw new Error(profileText('unavailable'));
     const snapshot = clearLegacyTags(JSON.parse(JSON.stringify(librarySnapshot)));
+    const revision = libraryRevision;
     profileStats(profile, snapshot);
     workspaceWriteQueue = workspaceWriteQueue.catch(() => {}).then(() => adapter.save(snapshot)).then(() => {
+      if (libraryRevision === revision) workspaceDirty = false;
+      workspaceSaveError = null;
+      clearTimeout(workspaceRetryTimer);
+      clearAppAlert('save');
       saveDataProfileRegistry();
       // 局域网同步服务在运行时保持快照最新，“发送到对方”始终是当前内容。
       lanSyncUpdateMeta();
@@ -4113,27 +4407,85 @@
     if (workspaceAdapter && activeDataProfile()) await queueWorkspaceSave();
   }
 
+  // 重新读取档案前先把还没落盘的编辑写进去；写不进去就不读，免得丢掉它们。
+  async function settleUnsavedEdits() {
+    if (workspaceDirty) await flushCurrentDataProfile();
+  }
+
   persist = function persistWorkspace() {
     const saveState = byId('saveState');
     clearLegacyTags(library);
-    autoSyncDirty = true;
+    libraryRevision += 1;
+    workspaceDirty = true;
     scheduleAutomaticSync();
     saveState.textContent = t('saving');
     saveState.classList.add('saving');
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(async () => {
-      saveRendererSettings();
-      try {
-        await queueWorkspaceSave();
-        saveState.textContent = t('saved');
-        saveState.classList.remove('saving');
-      } catch (error) {
-        saveState.textContent = uiText('saveFailed', '').replace(/[:：]\s*$/, '');
-        saveState.classList.remove('saving');
-        setStatus(byId('workspaceStatus'), error.message, 'error');
-      }
-    }, 320);
+    saveTimer = setTimeout(() => { void saveWorkspaceNow(); }, 320);
   };
+
+  // 把当前内容写进档案。失败时亮起常驻提示条并每 15 秒自动重试，直到写进去。
+  async function saveWorkspaceNow() {
+    const saveState = byId('saveState');
+    clearTimeout(saveTimer);
+    clearTimeout(workspaceRetryTimer);
+    const revision = libraryRevision;
+    try {
+      try { saveRendererSettings(); } catch (error) { reportSettingsSaveFailure(error); }
+      await queueWorkspaceSave();
+      if (libraryRevision !== revision) return true;
+      saveState.textContent = t('saved');
+      saveState.classList.remove('saving');
+      return true;
+    } catch (error) {
+      saveState.textContent = uiText('saveFailed', '').replace(/[:：]\s*$/, '');
+      saveState.classList.remove('saving');
+      setStatus(byId('workspaceStatus'), error.message || String(error), 'error');
+      reportWorkspaceSaveFailure(error);
+      return false;
+    }
+  }
+
+  function reportWorkspaceSaveFailure(error) {
+    workspaceSaveError = error;
+    clearTimeout(workspaceRetryTimer);
+    workspaceRetryTimer = setTimeout(() => { if (workspaceSaveError) void saveWorkspaceNow(); }, 15000);
+    setAppAlert('save', {
+      tone:'danger',
+      title:safetyText('saveFailTitle'),
+      detail:safetyText('saveFailDetail', error?.message || String(error)),
+      actions:[
+        { label:safetyText('retry'), primary:true, run:saveWorkspaceNow },
+        { label:safetyText('exportCopy'), run:exportEmergencyCopy }
+      ]
+    });
+  }
+
+  // 把屏幕上的内容另存到用户选的位置，不依赖原来的保存位置。
+  async function exportEmergencyCopy() {
+    const snapshot = clearLegacyTags(JSON.parse(JSON.stringify(library)));
+    try {
+      if (getSyncBridge() || window.showDirectoryPicker) {
+        const adapter = await chooseFolderAdapter('export');
+        if (!adapter) return;
+        if ((await inspectFolderAdapter(adapter)).hasActaData) throw new Error(safetyText('exportNotEmpty'));
+        await adapter.save(snapshot);
+      } else {
+        const url = URL.createObjectURL(new Blob([JSON.stringify(createPortableDataFolderBundle(snapshot))], { type:'application/json' }));
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = `Acta-${localDayKey()}.json`;
+        anchor.click();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+      }
+      showToast(safetyText('exportDone'));
+    } catch (error) { showSyncNotice(error.message || String(error), 'error'); }
+  }
+
+  // 网页版关闭页面前，还有没存进去的内容就让浏览器先问一句。
+  if (!window.actaDesktop && !window.Capacitor?.isNativePlatform?.()) {
+    window.addEventListener('beforeunload', event => { if (workspaceSaveError) event.preventDefault(); });
+  }
 
   // The debounced save plus the async write queue can outlive a closed window or a
   // backgrounded tab, so flush pending edits on pagehide. Local profiles finish
@@ -4142,7 +4494,7 @@
     clearTimeout(saveTimer);
     clearTimeout(autoSyncSaveTimer);
     autoSyncSaveTimer = null;
-    flushCurrentDataProfile().catch(() => {});
+    if (workspaceDirty) flushCurrentDataProfile().catch(reportWorkspaceSaveFailure);
   };
   window.addEventListener('pagehide', flushPendingSaves);
   document.addEventListener('visibilitychange', () => {
@@ -4167,7 +4519,11 @@
     let snapshot;
     try { snapshot = await nextAdapter.load(); }
     catch (error) {
+      // 曾经有内容的档案突然找不到了（移动硬盘没插、文件夹被移走）：
+      // 不能就地新建一份空的顶上，如实报错。
+      const known = profileStats(profile);
       if (!createIfMissing || !missingLibraryFile(error)) throw error;
+      if (known.notes + known.todos > 0) throw new Error(safetyText('dataMissing', profileLocation(profile)));
       snapshot = createBlankLibrary();
       await nextAdapter.save(snapshot);
     }
@@ -4177,14 +4533,22 @@
     uiSettings.workspaceLabel = nextAdapter.label;
     profile.label = profile.storage === 'local' ? localProfileLocation() : nextAdapter.label;
     profileStats(profile, snapshot);
+    dataProfiles.forEach(entry => { if (entry.standInFor === profile.id) delete entry.standInFor; });
     saveDataProfileRegistry();
-    saveRendererSettings();
+    try { saveRendererSettings(); } catch (error) { reportSettingsSaveFailure(error); }
     replaceLibrary(snapshot);
     updateWorkspaceUI();
     renderDataProfiles();
     byId('saveState').textContent = t('saved');
     byId('saveState').classList.remove('saving');
+    workspaceDirty = false;
+    workspaceSaveError = null;
+    clearTimeout(workspaceRetryTimer);
+    clearAppAlert('save');
     persistCarriedBoards();
+    if (previousId !== profile.id) clearAppAlert('damaged');
+    reportFolderHealth(profile, nextAdapter);
+    reportStandInProfile(profile);
     if (notify) setStatus(byId('workspaceStatus'), profileText(previousId === profile.id ? 'loaded' : 'switched', profile.name), 'success');
   }
 
@@ -4230,12 +4594,61 @@
       await activateDataProfile(uiSettings.activeDataProfileId, { createIfMissing:true, notify:false });
       setStatus(byId('workspaceStatus'), profileText('ready'), 'success');
     } catch (error) {
-      const recovery = { id:uid(), name:uniqueProfileName(profileText('defaultName')), storage:'local', label:localProfileLocation(), createdAt:new Date().toISOString(), updatedAt:new Date().toISOString(), noteCount:library.items.filter(item => item.type === 'note' && !isTrashed(item)).length, todoCount:library.items.filter(item => item.type === 'todo' && !isTrashed(item)).length };
-      dataProfiles.push(recovery);
-      await createLocalProfileAdapter(recovery).save(library);
-      await activateDataProfile(recovery.id, { notify:false });
-      setStatus(byId('workspaceStatus'), `${error.message} ${profileText('ready')}`, 'error');
+      // 原档案打不开：原样保留在列表里，先用一份空的临时档案接住新内容，
+      // 并用常驻提示说清楚。临时档案只建一份，下次再遇到直接复用。
+      const failed = activeDataProfile();
+      let standIn = dataProfiles.find(entry => entry.standIn && entry.storage === 'local' && entry.id !== failed?.id);
+      if (!standIn) {
+        standIn = { id:uid(), standIn:true, name:uniqueProfileName(safetyText('standInName')), storage:'local', label:localProfileLocation(), createdAt:new Date().toISOString(), updatedAt:new Date().toISOString(), noteCount:0, todoCount:0 };
+        dataProfiles.push(standIn);
+        // 首次从旧版升级时内存里可能是旧版的本地内容，一并接住。
+        await createLocalProfileAdapter(standIn).save(records.length ? createBlankLibrary() : library);
+      }
+      standIn.standInFor = failed?.id || '';
+      standIn.standInReason = error.message || String(error);
+      await activateDataProfile(standIn.id, { notify:false });
+      setStatus(byId('workspaceStatus'), standIn.standInReason, 'error');
     }
+  }
+
+  // 当前打开的是临时档案时提示原档案的情况，并给出重试入口。
+  function reportStandInProfile(profile) {
+    const original = profile.standInFor && dataProfileById(profile.standInFor);
+    if (!original) { clearAppAlert('open'); return; }
+    setAppAlert('open', {
+      tone:'danger',
+      title:safetyText('openFailTitle', original.name),
+      detail:safetyText('openFailDetail', profile.standInReason || '', profile.name),
+      actions:[
+        { label:safetyText('reopen'), primary:true, run:async () => {
+          try { await activateDataProfile(original.id, { interactive:true }); }
+          catch (error) { showSyncNotice(error.message || String(error), 'error'); }
+        } },
+        { label:safetyText('viewProfiles'), run:() => openSettings('workspace') }
+      ]
+    });
+  }
+
+  // 有文件读不出来时提示一次；同一批文件不会每次启动都重复提醒。
+  function reportFolderHealth(profile, adapter) {
+    const health = adapter?.health?.();
+    const signature = health ? [...health.damaged].sort().join('|') : '';
+    if (!health) clearAppAlert('damaged');
+    if (signature === (profile.damageNoticed || '')) return;
+    profile.damageNoticed = signature;
+    saveDataProfileRegistry();
+    if (!health) return;
+    const names = list => list.slice(0, 3).join(uiSettings.language === 'en' ? ', ' : '、') + (list.length > 3 ? '…' : '');
+    const lines = [
+      health.lost.length ? safetyText('damagedLost', health.lost.length, names(health.lost)) : '',
+      health.recovered.length ? safetyText('damagedRecovered', health.recovered.length) : '',
+      health.damaged.has(classificationsFile) ? safetyText('damagedFolders') : '',
+      health.damaged.has(dataManifestFile) ? safetyText('damagedManifest') : ''
+    ].filter(Boolean);
+    setAppAlert('damaged', {
+      tone:'warning', title:safetyText('damagedTitle', profile.name), detail:lines.join(' '),
+      actions:[{ label:safetyText('viewBackups'), primary:true, run:() => { openSettings('workspace'); openBackupManager(); } }]
+    });
   }
 
   byId('workspaceButton').addEventListener('click', () => openSettings('workspace'));
@@ -4254,9 +4667,13 @@
     const status = byId('workspaceStatus');
     try {
       setStatus(status, profileText('refreshingData'), '');
+      await settleUnsavedEdits();
       const adapter = await adapterForDataProfile(profile, false);
+      const revision = libraryRevision;
       const snapshot = await adapter.load();
-      replaceLibrary(clearLegacyTags(JSON.parse(JSON.stringify(snapshot))), { keepView: true });
+      if (libraryRevision !== revision) throw new Error(safetyText('editedMeanwhile'));
+      replaceLibrary(snapshot, { keepView: true });
+      reportFolderHealth(profile, adapter);
       profileStats(profile, snapshot);
       saveDataProfileRegistry();
       renderDataProfiles();
@@ -4476,10 +4893,7 @@
     backupRestoring = true;
     try {
       setStatus(status, profileText('backupBeforeRestore'), '');
-      const lanBridge = window.actaDesktop?.lanSync || window.actaMobileLan?.lanSync;
-      if (!lanBridge?.backupLocal) throw new Error(profileText('backupUnavailable'));
-      const snapshot = clearLegacyTags(JSON.parse(JSON.stringify(await loadDataProfileSnapshot(profile, false))));
-      await lanBridge.backupLocal(createPortableDataFolderBundle(snapshot), profile.name);
+      await writeBackup(await loadDataProfileSnapshot(profile, false), profile.name, 'sync');
       setStatus(status, profileText('readingBackup'), '');
       const bridge = getSyncBridge();
       if (!bridge?.readBackup) throw new Error(profileText('backupUnavailable'));
@@ -4570,15 +4984,85 @@
   // 单个档案的立即备份：快照 → 标准数据档案包 → 桌面专用命令优先，
   // 移动端 / 未更新桌面退化到 LAN 备份通道。返回备份目录名。
   const backupOneProfile = async (profile, lanBridge) => {
-    const snapshot = clearLegacyTags(JSON.parse(JSON.stringify(await loadDataProfileSnapshot(profile, false))));
-    const bundle = createPortableDataFolderBundle(snapshot);
+    const bundle = createPortableDataFolderBundle(await loadDataProfileSnapshot(profile, false));
     let created = null;
-    if (window.actaDesktop?.createBackup) {
-      try { created = await window.actaDesktop.createBackup(bundle, profile.name); } catch { created = null; }
-    }
-    if (!created) created = await lanBridge.backupLocal(bundle, profile.name);
+    if (window.actaDesktop?.createBackup) created = await window.actaDesktop.createBackup(bundle, profile.name);
+    if (!created) created = await lanBridge.backupLocal(bundle, profile.name, 'manual');
     return String(created?.path || '').split(/[\\/]/).filter(Boolean).pop() || profile.name;
   };
+
+  // 自动备份写入口：kind 为 daily / sync，各自按档案轮换。
+  const canWriteBackup = () => Boolean(window.actaDesktop?.createBackup || window.actaMobileLan?.lanSync?.backupLocal);
+  function writeBackup(snapshot, name, kind) {
+    const bundle = createPortableDataFolderBundle(snapshot);
+    if (window.actaDesktop?.createBackup) return window.actaDesktop.createBackup(bundle, name, kind);
+    if (window.actaMobileLan?.lanSync?.backupLocal) return window.actaMobileLan.lanSync.backupLocal(bundle, name, kind);
+    throw new Error(profileText('backupUnavailable'));
+  }
+
+  // 覆盖前留底。网页版没有备份文件夹，改存为一份固定的本地副本档案，
+  // 每次覆盖同一份。留底失败就抛错，调用方据此放弃覆盖。
+  async function keepCopyBeforeOverwrite(snapshot, name, sourceId) {
+    if (!(snapshot.items || []).length && !(snapshot.boards || []).length) return;
+    if (canWriteBackup()) { await writeBackup(snapshot, name, 'sync'); return; }
+    const existing = dataProfiles.find(entry => entry.syncCopyOf === sourceId && entry.id !== activeDataProfile()?.id);
+    if (existing) {
+      await createLocalProfileAdapter(existing).save(snapshot);
+      profileStats(existing, snapshot);
+      saveDataProfileRegistry();
+      renderDataProfiles();
+      return;
+    }
+    const copy = await saveSnapshotAsProfile(snapshot, `${name} ${safetyText('beforeSyncSuffix')}`);
+    copy.syncCopyOf = sourceId;
+    saveDataProfileRegistry();
+  }
+
+  // —— 每日自动备份 ——
+  // 每个档案每天最多一份，内容没变就不重复存——这样留下的 7 份是 7 个
+  // 不同时刻的内容。空档案不备份，免得挤掉有内容的旧备份。
+  let dailyBackupRunning = false;
+  async function runDailyBackups() {
+    if (dailyBackupRunning || !uiSettings.dailyBackup || !canWriteBackup() || !workspaceAdapter) return;
+    dailyBackupRunning = true;
+    const today = localDayKey();
+    try {
+      const log = isRecord(uiSettings.dailyBackupLog) ? uiSettings.dailyBackupLog : {};
+      const next = Object.fromEntries(Object.entries(log).filter(([id]) => dataProfileById(id)));
+      for (const profile of [...dataProfiles]) {
+        if (next[profile.id]?.day === today) continue;
+        const isActive = profile.id === activeDataProfile()?.id;
+        try {
+          const snapshot = isActive ? library : await (await adapterForDataProfile(profile, false)).load();
+          if (!snapshot.items.length && !snapshot.boards?.length) continue;
+          const print = hashText(stableText([snapshot.items, snapshot.folders, snapshot.boards || []]));
+          if (next[profile.id]?.print !== print) await writeBackup(snapshot, profile.name, 'daily');
+          next[profile.id] = { day:today, print };
+          if (isActive) clearAppAlert('backup');
+        } catch (error) {
+          // 没打开的档案可能只是硬盘没插，下次再试；当前档案备份失败要说。
+          if (isActive) setAppAlert('backup', {
+            tone:'warning', title:safetyText('dailyFailTitle'), detail:safetyText('dailyFailDetail', error.message || String(error)),
+            actions:[{ label:safetyText('retry'), primary:true, run:runDailyBackups }]
+          });
+        }
+      }
+      uiSettings.dailyBackupLog = next;
+      saveUISettings();
+    } finally { dailyBackupRunning = false; }
+  }
+  const dailyBackupSetting = byId('dailyBackupSetting');
+  if (dailyBackupSetting) {
+    byId('dailyBackupGroup').hidden = !canWriteBackup();
+    dailyBackupSetting.checked = uiSettings.dailyBackup !== false;
+    dailyBackupSetting.addEventListener('change', () => {
+      uiSettings.dailyBackup = dailyBackupSetting.checked;
+      saveUISettings();
+      setStatus(byId('workspaceStatus'), safetyText(uiSettings.dailyBackup ? 'dailyOn' : 'dailyOff'), 'success');
+      if (uiSettings.dailyBackup) void runDailyBackups();
+      else clearAppAlert('backup');
+    });
+  }
 
   async function createDataBackupNow(statusNode) {
     const profile = activeDataProfile();
@@ -4786,6 +5270,11 @@
   });
 
   const dataProfilesReady = initializeDataProfiles();
+  // 启动稳定后做当天的备份；长时间不关的窗口每半小时看一次是否跨天。
+  dataProfilesReady.then(() => {
+    setTimeout(() => { void runDailyBackups(); }, 12000);
+    setInterval(() => { void runDailyBackups(); }, 30 * 60000);
+  }).catch(() => {});
   let settingsCloseTimer = 0;
 
   function openSettings(page = 'general') {
@@ -4869,21 +5358,21 @@
       versionCurrent:'正在使用', versionPrerelease:'测试版',
       versionLoading:'正在读取发布记录…', versionEmpty:'这个通道还没有可安装的发布。', versionError:'读取发布记录失败：{detail}',
       versionUpgrade:'升级到此版本', versionDowngrade:'降级到此版本', versionReinstall:'重新安装', versionDownload:'前往下载',
-      versionNotesEmpty:'（这个版本没有填写更新说明）', versionHint:'当前 v{version}',
+      versionNotesMore:'展开全部', versionNotesLess:'收起', versionNotesEmpty:'（这个版本没有填写更新说明）', versionHint:'当前 v{version}',
       versionDowngradeTitle:'降级会覆盖当前程序', versionDowngradeBody:'旧版本可能读不懂新版本写入的数据（数据档案格式、计划板、后来新增的字段）。一旦用旧版本保存，新版本里的内容可能永久丢失，再升级也找不回来。建议先到「行记数据」里立即备份再继续。', versionDowngradeConfirm:'我已备份，仍然降级', versionCancel:'取消', },
     en: { checking:'Checking for updates…', latest:'Acta is up to date ({version}).', available:'A new version {remote} is available. {link}.', noRelease:'No releases have been published on GitHub yet. {link}.', error:'Update check failed: {detail}', downloadLink:'Get the update', releasesLink:'View releases',
       probing:'Probing speed…', probeAssetFail:'Could not resolve a download URL for the speed test: {detail}', probeLine:'{label}: {kbps} KB/s ({sec}s, {mb} MB)', probeFailLine:'{label}: unreachable (HTTP {status})', probeErrorLine:'{label}: probe failed: {detail}', probeFaster:'faster', probeDirectLabel:'GitHub direct', probeProxyLabel:'GitHub-proxy',
       versionCurrent:'In use', versionPrerelease:'Beta',
       versionLoading:'Reading release history…', versionEmpty:'No installable releases on this channel yet.', versionError:'Could not read release history: {detail}',
       versionUpgrade:'Upgrade to this version', versionDowngrade:'Downgrade to this version', versionReinstall:'Reinstall', versionDownload:'Open download',
-      versionNotesEmpty:'(no release notes for this version)', versionHint:'Current v{version}',
+      versionNotesMore:'Show all', versionNotesLess:'Show less', versionNotesEmpty:'(no release notes for this version)', versionHint:'Current v{version}',
       versionDowngradeTitle:'Downgrading replaces the app', versionDowngradeBody:'An older build may not understand data written by this one (archive format, boards, fields added later). Once the old build saves, newer content can be lost for good — upgrading again will not bring it back. Back up first from “Acta data”.', versionDowngradeConfirm:'I have a backup, downgrade', versionCancel:'Cancel', },
     'zh-Hant': { checking:'正在檢查更新…', latest:'目前已是最新版本（{version}）。', available:'發現新版本 {remote}，{link}。', noRelease:'尚未在 GitHub 上發佈版本，{link}。', error:'檢查更新失敗：{detail}', downloadLink:'前往下載', releasesLink:'查看發佈頁',
       probing:'正在測速…', probeAssetFail:'無法取得用於測速的下載地址：{detail}', probeLine:'{label}：{kbps} KB/s（{sec}s，{mb} MB）', probeFailLine:'{label}：無法存取（HTTP {status}）', probeErrorLine:'{label}：測速失敗：{detail}', probeFaster:'更快', probeDirectLabel:'GitHub 直連', probeProxyLabel:'GitHub-proxy',
       versionCurrent:'正在使用', versionPrerelease:'測試版',
       versionLoading:'正在讀取發佈記錄…', versionEmpty:'這個通道還沒有可安裝的發佈。', versionError:'讀取發佈記錄失敗：{detail}',
       versionUpgrade:'升級到此版本', versionDowngrade:'降級到此版本', versionReinstall:'重新安裝', versionDownload:'前往下載',
-      versionNotesEmpty:'（這個版本沒有填寫更新說明）', versionHint:'目前 v{version}',
+      versionNotesMore:'展開全部', versionNotesLess:'收起', versionNotesEmpty:'（這個版本沒有填寫更新說明）', versionHint:'目前 v{version}',
       versionDowngradeTitle:'降級會覆蓋目前程式', versionDowngradeBody:'舊版本可能讀不懂新版本寫入的資料（資料檔案格式、計畫板、後來新增的欄位）。一旦用舊版本儲存，新版本裡的內容可能永久遺失，再升級也找不回來。建議先到「行記資料」立即備份再繼續。', versionDowngradeConfirm:'我已備份，仍然降級', versionCancel:'取消', }
   };
   let aboutUpdateState = 'idle';
@@ -4986,7 +5475,7 @@
           setUpdateStatus('latest', { version: currentActaVersion() });
         } else {
           setUpdateStatus('available', { remote: info.version, url: info.url });
-          window.actaUpdater?.open(info, { fromAbout: true });
+          window.actaUpdater?.open(info);
         }
         return;
       }
@@ -5061,6 +5550,7 @@
   let versionEntries = [];
   let versionRequestId = 0;
   let confirmingDowngrade = '';
+  const expandedNotes = new Set();
 
   const releaseDirection = version => {
     const difference = compareActaVersion(version, currentActaVersion());
@@ -5072,17 +5562,6 @@
     const date = new Date(stamp);
     return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
   };
-  // Release 说明是 Markdown：行首的 # 对一份清单没有任何信息量，而紧跟的
-  // 「## v4.2.0（日期）」与行头的版本号重复。去掉这两类，并把空行收成
-  // 单换行——清单里只有三行位置，一段说明塞不下空行。
-  const cleanReleaseNotes = value => String(value || '')
-    .replace(/\r/g, '')
-    .split('\n')
-    .filter(line => !/^#{1,2}\s*v?\d+\.\d+\.\d+/i.test(line.trim()))
-    .map(line => line.replace(/^#{2,6}\s*/, '').replace(/\*\*|__|`|~~/g, '').trim())
-    .filter(Boolean)
-    .join('\n')
-    .trim();
   const formatReleaseSize = bytes => (Number(bytes) > 0 ? `${(Number(bytes) / (1024 * 1024)).toFixed(1)} MB` : '');
   const releaseCanInstall = entry => entry.installable && Boolean(entry.url);
 
@@ -5120,10 +5599,13 @@
       : `<button type="button" class="settings-button secondary version-install-button" data-version-link="${escapeHTML(entry.htmlUrl || ACTA_RELEASES_URL)}">${escapeHTML(updateText('versionDownload'))}</button>`;
     const size = formatReleaseSize(entry.size);
     const confirming = confirmingDowngrade === entry.version;
-    const notes = cleanReleaseNotes(entry.notes) || updateText('versionNotesEmpty');
+    // 先收成几行，点「展开全部」看完整说明。
+    const notes = releaseNotesHTML(entry.notes) || `<p>${escapeHTML(updateText('versionNotesEmpty'))}</p>`;
+    const expanded = expandedNotes.has(entry.version);
     return `<article class="version-row${isCurrent ? ' is-current' : ''}">
       <div class="version-row-head"><b>v${escapeHTML(entry.version)}</b>${badge}<time>${escapeHTML(formatReleaseDate(entry.publishedAt))}</time></div>
-      <p class="version-notes">${escapeHTML(notes)}</p>
+      <div class="version-notes release-notes${expanded ? ' is-expanded' : ''}">${notes}</div>
+      <button type="button" class="version-notes-toggle" data-version-notes="${escapeHTML(entry.version)}" aria-expanded="${expanded}" hidden>${escapeHTML(updateText(expanded ? 'versionNotesLess' : 'versionNotesMore'))}</button>
       <div class="version-row-actions">${size ? `<span class="version-size">${escapeHTML(size)}</span>` : ''}${action}</div>
       ${confirming ? `<div class="version-downgrade">
         <p><b>${escapeHTML(updateText('versionDowngradeTitle'))}</b><br>${escapeHTML(updateText('versionDowngradeBody'))}</p>
@@ -5143,6 +5625,10 @@
       return;
     }
     body.innerHTML = versionEntries.map(versionRowHTML).join('');
+    // 只有真的放不下时才给展开按钮。
+    body.querySelectorAll('.version-notes').forEach(notes => {
+      notes.nextElementSibling.hidden = !notes.classList.contains('is-expanded') && notes.scrollHeight <= notes.clientHeight + 2;
+    });
   }
 
   async function fetchVersionEntries(channel) {
@@ -5175,7 +5661,7 @@
         : null;
       return {
         version,
-        notes: String(release.body || '').slice(0, 600),
+        notes: String(release.body || '').slice(0, 20000),
         publishedAt: release.published_at || '',
         prerelease,
         size: Number(asset?.size) || 0,
@@ -5259,6 +5745,15 @@
     void loadVersionEntries();
   });
   byId('versionHistoryBody')?.addEventListener('click', event => {
+    const toggle = event.target.closest('[data-version-notes]');
+    if (toggle) {
+      const notes = toggle.previousElementSibling;
+      const expanded = notes.classList.toggle('is-expanded');
+      if (expanded) expandedNotes.add(toggle.dataset.versionNotes); else expandedNotes.delete(toggle.dataset.versionNotes);
+      toggle.setAttribute('aria-expanded', String(expanded));
+      toggle.textContent = updateText(expanded ? 'versionNotesLess' : 'versionNotesMore');
+      return;
+    }
     const install = event.target.closest('[data-version-install]');
     if (install) {
       const entry = versionEntries.find(item => item.version === install.dataset.versionInstall);
@@ -5691,30 +6186,26 @@
     clearTimeout(autoSyncSaveTimer);
     autoSyncSaveTimer = null;
     try {
-      // 刷新只读取数据源，不把任何内容写回文件夹或云端。
-      let snapshot;
       if (syncAdapter) {
-        snapshot = await syncAdapter.load();
-        replaceLibrary(snapshot, { keepView: true });
-        await refreshCloudVersion();
-        autoSyncBaseline = librarySignature(snapshot);
-        autoSyncDirty = false;
+        // 与自动同步同一套判断：网盘更新了才载入，本机有没上传的修改就保留。
+        if (await syncWithCloud('refresh') === 'failed') throw Object.assign(new Error(byId('oneDriveStatus').textContent), { reported:true });
         updateWorkspaceUI();
         renderDataProfiles();
-        setStatus(byId('oneDriveStatus'), copy.syncDone, 'success');
-        showSyncNotice(copy.syncDone);
       } else {
         const profile = activeDataProfile();
         if (!profile) throw new Error(profileText('unavailable'));
+        await settleUnsavedEdits();
         const adapter = workspaceAdapter || await adapterForDataProfile(profile, true);
-        snapshot = await adapter.load();
+        const revision = libraryRevision;
+        const snapshot = await adapter.load();
+        if (libraryRevision !== revision) throw new Error(safetyText('editedMeanwhile'));
         workspaceAdapter = adapter;
         profileStats(profile, snapshot);
         saveDataProfileRegistry();
         replaceLibrary(snapshot, { keepView: true });
+        reportFolderHealth(profile, adapter);
         updateWorkspaceUI();
         renderDataProfiles();
-        autoSyncDirty = false;
         setStatus(byId('workspaceStatus'), copy.localDone, 'success');
         showSyncNotice(copy.localDone);
       }
@@ -5723,6 +6214,7 @@
       persistCarriedBoards();
       settleDataRefreshStatus(source === 'sync' ? copy.syncDone : copy.localDone);
     } catch (error) {
+      if (error.reported) { settleDataRefreshStatus(error.message); return; }
       const message = `${copy.failed}${error.message}`;
       settleDataRefreshStatus(message);
       if (source === 'sync') setStatus(byId('oneDriveStatus'), message, 'error');
@@ -7881,14 +8373,8 @@
   autoSyncSetting.checked = Boolean(uiSettings.autoSync);
   autoSyncInterval.value = String(uiSettings.autoSyncInterval || 5);
 
-  function activateSelectedCloudAdapter(resetBaseline = false) {
+  function activateSelectedCloudAdapter() {
     oneDriveAdapter = webDavAdapter;
-    if (resetBaseline) {
-      oneDriveRemoteVersion = '';
-      oneDriveBaselineReady = false;
-      autoSyncBaseline = librarySignature();
-      autoSyncDirty = false;
-    }
     return oneDriveAdapter;
   }
 
@@ -7914,7 +8400,7 @@
     autoSyncInterval.value = String(uiSettings.autoSyncInterval || 5);
     updateOneDriveUI();
     if (uiSettings.autoSync && oneDriveAdapter) {
-      autoSyncTimer = setInterval(() => runAutomaticSync('interval'), Math.max(1, Number(uiSettings.autoSyncInterval) || 5) * 60000);
+      autoSyncTimer = setInterval(() => runAutomaticSync(), Math.max(1, Number(uiSettings.autoSyncInterval) || 5) * 60000);
       if (report) {
         setStatus(byId('oneDriveStatus'), syncText('waiting'), 'success');
         showSyncNotice(syncText('waiting'));
@@ -7928,97 +8414,233 @@
   function scheduleAutomaticSync() {
     clearTimeout(autoSyncSaveTimer);
     if (!uiSettings.autoSync || !oneDriveAdapter) return;
-    autoSyncSaveTimer = setTimeout(() => runAutomaticSync('change'), 1800);
+    autoSyncSaveTimer = setTimeout(() => runAutomaticSync(), 1800);
   }
 
-  async function refreshCloudVersion() {
-    oneDriveRemoteVersion = oneDriveAdapter?.version ? await oneDriveAdapter.version() : '';
-    oneDriveBaselineReady = true;
-    return oneDriveRemoteVersion;
+  // —— 网盘同步的判断依据 ——
+  // 每个网盘位置记住上次对齐时两边各是什么内容（短指纹）与网盘版本，存在
+  // 本机，重启后仍在。每次同步先看清谁改过，再决定方向：
+  //   只有本机改过 → 上传；只有网盘改过 → 先备份本机再载入；
+  //   两边都改过，或从没对齐过且内容不同 → 停下来让用户选。
+  // 网盘位置跟随它绑定的那份档案，切到别的档案时自动同步暂停，不会互相覆盖。
+  const cloudStateStorageKey = 'acta.sync.state.v1';
+  const cloudStateKey = adapter => hashText(`${adapter.config.server}\n${adapter.config.username}`);
+  const readCloudStates = () => {
+    try { const value = JSON.parse(localStorage.getItem(cloudStateStorageKey) || '{}'); return isRecord(value) ? value : {}; }
+    catch { return {}; }
+  };
+  // 写不进去也不影响内容安全：下次没有依据，会改为询问用户。
+  const writeCloudState = (key, value) => {
+    const states = readCloudStates();
+    states[key] = value;
+    try { localStorage.setItem(cloudStateStorageKey, JSON.stringify(states)); }
+    catch { delete states[key]; try { localStorage.removeItem(cloudStateStorageKey); } catch { /* 忽略 */ } }
+  };
+  const snapshotPrint = snapshot => hashText(stableText([snapshot.items, snapshot.folders, snapshot.boards || []]));
+  // 正文在网盘上是 Markdown，往返一次写法会有细微变化：本机内容先按同样的
+  // 方式往返，再与网盘比，格式差异不会被误当成修改。
+  const localPrint = snapshot => {
+    const documents = JSON.parse(JSON.stringify(createDataFolderDocuments(snapshot)));
+    return snapshotPrint(libraryFromDataFolderDocuments({
+      ...documents,
+      boards:{ boards:documents.boardFiles.map(entry => entry.document.board) },
+      notes:documents.notes.map(entry => ({ config:entry.config, markdown:entry.markdown })),
+      todos:documents.todos.map(entry => entry.document)
+    }));
+  };
+  const isBlankSnapshot = snapshot => !snapshot.items.length && !(snapshot.boards || []).length;
+  let cloudConflictOpen = false;
+  let cloudConflictPaused = false;
+  let cloudSyncAgain = false;
+
+  // 返回本次结果；mode：auto 自动、refresh 刷新、upload 手动上传、download 手动下载。
+  async function reconcileCloud(mode) {
+    const adapter = oneDriveAdapter;
+    const profile = activeDataProfile();
+    if (!adapter || !profile || !workspaceAdapter) throw new Error(profileText('unavailable'));
+    const key = cloudStateKey(adapter);
+    const state = readCloudStates()[key];
+    const base = state?.profileId === profile.id ? state : null;
+    const revision = libraryRevision;
+    const stillCurrent = () => adapter === oneDriveAdapter && activeDataProfile()?.id === profile.id && libraryRevision === revision;
+    const mine = localPrint(library);
+    // 本机有文件读不出来时，「少了几条」不是用户删的：不能直接当成修改传
+    // 上去，否则网盘上完好的那几条会被清掉。每种损坏情况只需用户选一次。
+    const health = workspaceAdapter.health?.();
+    const damage = health ? hashText([...health.damaged].sort().join('|')) : '';
+    const damageSettled = damage === (base?.damage || '');
+
+    const upload = async () => {
+      const snapshot = JSON.parse(JSON.stringify(library));
+      const print = localPrint(snapshot);
+      // 先记下「正在上传的是什么」：中途断开后，下次能认出网盘上那份是自己传的。
+      writeCloudState(key, { ...(base || {}), profileId:profile.id, pending:print });
+      await adapter.save(snapshot);
+      writeCloudState(key, { profileId:profile.id, version:await adapter.version(), local:print, remote:print, damage });
+      return 'uploaded';
+    };
+
+    const version = await adapter.version();
+    if (!version) {
+      if (mode === 'download') throw new Error(safetyText('cloudEmpty'));
+      if (mode === 'refresh' && !uiSettings.autoSync) return 'cloud-empty';
+      return upload();
+    }
+    const keepLocal = () => mode === 'refresh' && !uiSettings.autoSync ? 'local-ahead' : upload();
+    if (mode !== 'download' && base && damageSettled && !isBlankSnapshot(library) && version !== 'present' && version === base.version) return mine === base.local ? 'current' : keepLocal();
+
+    let remote;
+    try { remote = await adapter.load(); }
+    catch (error) {
+      // 网盘上的内容不完整：不载入，也不自动覆盖；只有用户主动上传并确认时才替换。
+      if (mode === 'upload' && window.confirm(safetyText('cloudBrokenConfirm', error.message))) return upload();
+      throw error;
+    }
+    if (!stillCurrent()) return 'again';
+    const theirs = snapshotPrint(remote);
+    if (theirs === mine) {
+      writeCloudState(key, { profileId:profile.id, version, local:mine, remote:theirs, damage });
+      return 'current';
+    }
+
+    const takeRemote = async () => {
+      await keepCopyBeforeOverwrite(library, profile.name, profile.id);
+      if (!stillCurrent()) return 'again';
+      replaceLibrary(remote, { keepView:true });
+      workspaceDirty = true;
+      try { await queueWorkspaceSave(); }
+      catch (error) { reportWorkspaceSaveFailure(error); throw error; }
+      writeCloudState(key, { profileId:profile.id, version, local:localPrint(library), remote:theirs, damage });
+      renderDataProfiles();
+      return 'downloaded';
+    };
+    if (mode === 'download') return takeRemote();
+
+    const remoteUntouched = base && (theirs === base.remote || theirs === base.pending);
+    const localUntouched = base && mine === base.local;
+    // 一边突然整个空了，多半不是有意的：交给用户决定，不自动传播。
+    const emptied = isBlankSnapshot(library) && !isBlankSnapshot(remote);
+    if (damageSettled) {
+      if ((remoteUntouched && !emptied) || (!base && isBlankSnapshot(remote))) return keepLocal();
+      if (mode !== 'upload' && !isBlankSnapshot(remote) && (localUntouched || (emptied && !base))) return takeRemote();
+    }
+
+    const choice = await askCloudConflict(profile, remote);
+    if (!choice) return 'paused';
+    if (!stillCurrent() || (version !== 'present' && await adapter.version() !== version)) return 'again';
+    if (choice === 'cloud') return takeRemote();
+    if (choice === 'both') await saveSnapshotAsProfile(remote, `${profile.name} ${safetyText('cloudCopySuffix')}`);
+    else await keepCopyBeforeOverwrite(remote, `${profile.name} ${safetyText('cloudCopySuffix')}`, `cloud:${profile.id}`);
+    return upload();
   }
 
-  async function runAutomaticSync(reason = 'interval') {
-    if (autoSyncBusy || !uiSettings.autoSync || !oneDriveAdapter) return;
+  function askCloudConflict(profile, remote) {
+    cloudConflictOpen = true;
+    return new Promise(resolve => {
+      const side = (title, snapshot, kind) => {
+        const items = snapshot.items.filter(item => !isTrashed(item));
+        const latest = snapshot.items.reduce((value, item) => (item.updatedAt || '') > value ? item.updatedAt : value, '');
+        return `<div class="backup-restore-side is-${kind}">
+          <b>${escapeHTML(title)}</b>
+          <strong>${escapeHTML(profileText('backupStats', items.filter(item => item.type === 'note').length, items.filter(item => item.type === 'todo').length, (snapshot.boards || []).length))}</strong>
+          <small>${escapeHTML(latest ? safetyText('lastEdited', formatBackupTime(latest)) : safetyText('noContent'))}</small>
+        </div>`;
+      };
+      const option = (value, icon, title, hint) => `<button type="button" class="cloud-conflict-option" data-cloud-choice="${value}"><svg><use href="#i-${icon}"/></svg><span><b>${escapeHTML(title)}</b><small>${escapeHTML(hint)}</small></span></button>`;
+      const dialog = document.createElement('dialog');
+      dialog.className = 'relation-dialog cloud-conflict-dialog';
+      dialog.innerHTML = `
+        <header class="relation-dialog-head"><span><svg><use href="#i-cloud"/></svg></span><div><h3>${escapeHTML(safetyText('conflictTitle'))}</h3><small>${escapeHTML(safetyText('conflictHint', profile.name))}</small></div><button class="relation-dialog-close" type="button" aria-label="${escapeHTML(t('close'))}"><svg><use href="#i-close"/></svg></button></header>
+        <div class="relation-dialog-body">
+          <div class="backup-restore-compare cloud-conflict-compare">${side(safetyText('sideLocal'), library, 'current')}${side(safetyText('sideCloud'), remote, 'backup')}</div>
+          <div class="cloud-conflict-options">
+            ${option('both', 'layers', safetyText('keepBoth'), safetyText('keepBothHint'))}
+            ${option('local', 'upload', safetyText('useLocal'), safetyText('useLocalHint'))}
+            ${option('cloud', 'download', safetyText('useCloud'), safetyText('useCloudHint'))}
+          </div>
+        </div>
+        <footer class="settings-actions"><button type="button" class="settings-button secondary" data-cloud-later>${escapeHTML(safetyText('later'))}</button></footer>`;
+      let settled = false;
+      const finish = value => {
+        if (settled) return;
+        settled = true;
+        cloudConflictOpen = false;
+        cloudConflictPaused = !value;
+        if (dialog.open) dialog.close();
+        dialog.remove();
+        if (value) clearAppAlert('cloud');
+        else setAppAlert('cloud', {
+          tone:'warning', title:safetyText('conflictTitle'), detail:safetyText('conflictPaused'),
+          actions:[{ label:safetyText('chooseNow'), primary:true, run:() => { cloudConflictPaused = false; return syncWithCloud('upload'); } }]
+        });
+        resolve(value);
+      };
+      dialog.addEventListener('close', () => finish(''));
+      dialog.addEventListener('cancel', event => { event.preventDefault(); finish(''); });
+      dialog.querySelector('.relation-dialog-close').addEventListener('click', () => finish(''));
+      dialog.querySelector('[data-cloud-later]').addEventListener('click', () => finish(''));
+      dialog.querySelectorAll('[data-cloud-choice]').forEach(button => button.addEventListener('click', () => finish(button.dataset.cloudChoice)));
+      document.body.appendChild(dialog);
+      dialog.showModal();
+    });
+  }
+
+  // 同步的唯一入口：同一时间只跑一次，期间的新编辑在结束后补跑。
+  async function syncWithCloud(mode) {
+    if (!oneDriveAdapter) return 'failed';
+    if (autoSyncBusy) {
+      cloudSyncAgain = true;
+      if (!cloudConflictOpen && mode !== 'auto') showSyncNotice(syncText('working'), 'working');
+      return 'busy';
+    }
+    if (mode === 'auto' && (!uiSettings.autoSync || cloudConflictPaused)) return 'paused';
+    if (mode === 'auto') {
+      const bound = readCloudStates()[cloudStateKey(oneDriveAdapter)]?.profileId;
+      if (bound && bound !== activeDataProfile()?.id && dataProfileById(bound)) {
+        setStatus(byId('oneDriveStatus'), safetyText('cloudOtherProfile', dataProfileById(bound).name));
+        return 'other-profile';
+      }
+    }
     autoSyncBusy = true;
+    cloudSyncAgain = false;
+    const report = (message, state = 'success') => {
+      setStatus(byId('oneDriveStatus'), message, state);
+      showSyncNotice(message, state === 'error' ? 'error' : '');
+    };
     showSyncNotice(syncText('working'), 'working', true);
     setStatus(byId('oneDriveStatus'), syncText('working'));
+    let result = 'failed';
     try {
-      const currentSnapshot = JSON.parse(JSON.stringify(library));
-      const currentSignature = librarySignature(currentSnapshot);
-      if (oneDriveBaselineReady && (autoSyncDirty || reason === 'change')) {
-        const remoteVersion = oneDriveAdapter.version ? await oneDriveAdapter.version() : '';
-        if (remoteVersion && oneDriveBaselineReady && oneDriveRemoteVersion && remoteVersion !== oneDriveRemoteVersion) {
-          uiSettings.autoSync = false;
-          saveUISettings();
-          configureAutomaticSync();
-          const conflictError = new Error(syncText('conflict'));
-          conflictError.code = 'ACTA_SYNC_CONFLICT';
-          throw conflictError;
-        }
-        await oneDriveAdapter.save(currentSnapshot);
-        await refreshCloudVersion();
-        autoSyncBaseline = currentSignature;
-        autoSyncDirty = librarySignature() !== currentSignature;
-        setStatus(byId('oneDriveStatus'), syncText('uploaded'), 'success');
-        showSyncNotice(syncText('uploaded'));
-        if (autoSyncDirty) scheduleAutomaticSync();
-      } else {
-        try {
-          const remoteVersion = oneDriveAdapter.version ? await oneDriveAdapter.version() : '';
-          if (oneDriveBaselineReady && remoteVersion && remoteVersion === oneDriveRemoteVersion) {
-            setStatus(byId('oneDriveStatus'), syncText('current'), 'success');
-            showSyncNotice(syncText('current'));
-            return;
-          }
-          const remoteLibrary = await oneDriveAdapter.load();
-          const remoteSignature = librarySignature(remoteLibrary);
-          if (!oneDriveBaselineReady && autoSyncDirty && remoteSignature !== currentSignature) {
-            uiSettings.autoSync = false;
-            saveUISettings();
-            configureAutomaticSync();
-            const conflictError = new Error(syncText('conflict'));
-            conflictError.code = 'ACTA_SYNC_CONFLICT';
-            throw conflictError;
-          }
-          if (remoteSignature !== autoSyncBaseline && remoteSignature !== currentSignature) {
-            replaceLibrary(remoteLibrary);
-            autoSyncBaseline = remoteSignature;
-            autoSyncDirty = false;
-            if (workspaceAdapter) await queueWorkspaceSave(remoteLibrary);
-            setStatus(byId('oneDriveStatus'), syncText('downloaded'), 'success');
-            showSyncNotice(syncText('downloaded'));
-          } else {
-            autoSyncBaseline = remoteSignature;
-            setStatus(byId('oneDriveStatus'), syncText('current'), 'success');
-            showSyncNotice(syncText('current'));
-          }
-          await refreshCloudVersion();
-        } catch (error) {
-          if (!missingLibraryFile(error)) throw error;
-          await oneDriveAdapter.save(currentSnapshot);
-          await refreshCloudVersion();
-          autoSyncBaseline = currentSignature;
-          autoSyncDirty = false;
-          setStatus(byId('oneDriveStatus'), syncText('uploaded'), 'success');
-          showSyncNotice(syncText('uploaded'));
-        }
-      }
+      result = await reconcileCloud(mode);
+      if (result === 'again') { cloudSyncAgain = true; if (mode !== 'auto') result = await reconcileCloud(mode); }
+      if (['uploaded', 'downloaded', 'current'].includes(result)) { cloudConflictPaused = false; clearAppAlert('cloud'); }
+      if (result === 'uploaded') report(syncText(mode === 'upload' ? 'manualUpload' : 'uploaded'));
+      else if (result === 'downloaded') report(syncText(mode === 'download' ? 'manualDownload' : 'downloaded'));
+      else if (result === 'local-ahead') report(safetyText('localAhead'));
+      else if (result === 'cloud-empty') report(safetyText('cloudEmpty'), '');
+      else if (result === 'paused') report(safetyText('conflictPaused'), 'error');
+      else if (result === 'again') report(syncText('waiting'), '');
+      else report(syncText('current'));
     } catch (error) {
-      const message = error.code === 'ACTA_SYNC_CONFLICT' ? error.message : `${syncText(autoSyncDirty ? 'uploadFail' : 'downloadFail')}${error.message}`;
-      setStatus(byId('oneDriveStatus'), message, 'error');
-      showSyncNotice(message, 'error');
+      result = 'failed';
+      const direction = mode === 'upload' ? 'uploadFail' : mode === 'download' ? 'downloadFail' : '';
+      report(`${direction ? syncText(direction) : safetyText('syncFail')}${error.message || error}`, 'error');
     } finally {
       autoSyncBusy = false;
+      if (cloudSyncAgain) { cloudSyncAgain = false; scheduleAutomaticSync(); }
     }
+    return result;
   }
+  const runAutomaticSync = () => syncWithCloud('auto');
 
   autoSyncSetting.addEventListener('change', async () => {
     uiSettings.autoSync = autoSyncSetting.checked;
     saveUISettings();
     if (uiSettings.autoSync) {
-      activateSelectedCloudAdapter(true);
+      activateSelectedCloudAdapter();
+      cloudConflictPaused = false;
       configureAutomaticSync(true);
-      setTimeout(() => runAutomaticSync('interval'), 450);
+      setTimeout(() => runAutomaticSync(), 450);
     } else configureAutomaticSync(true);
   });
   autoSyncInterval.addEventListener('change', () => {
@@ -8052,12 +8674,11 @@
       await storeDirectoryHandle(webDavCredentialStorageKey, webDavCredentials);
       oneDriveAdapter = adapter;
       saveUISettings();
-      await refreshCloudVersion();
-      autoSyncBaseline = librarySignature();
-      autoSyncDirty = false;
+      cloudConflictPaused = false;
       updateOneDriveUI(syncText('webDavConnected'));
       showSyncNotice(syncText('webDavConnected'));
       configureAutomaticSync();
+      if (uiSettings.autoSync) setTimeout(runAutomaticSync, 450);
     } catch (error) {
       webDavAdapter = previousAdapter;
       webDavCredentials = previousCredentials;
@@ -8082,51 +8703,17 @@
     webDavPassword.value = '';
     await removeDirectoryHandle(webDavCredentialStorageKey).catch(() => {});
     oneDriveAdapter = null;
-    oneDriveRemoteVersion = '';
-    oneDriveBaselineReady = false;
-    autoSyncBaseline = '';
-    autoSyncDirty = false;
+    cloudConflictPaused = false;
+    clearAppAlert('cloud');
     saveUISettings();
     configureAutomaticSync();
     updateOneDriveUI(syncText('disconnected'));
     showSyncNotice(syncText('disconnected'));
   });
 
-  byId('uploadOneDrive').addEventListener('click', async () => {
-    if (!oneDriveAdapter) return;
-    showSyncNotice(syncText('working'), 'working', true);
-    try {
-      const snapshot = JSON.parse(JSON.stringify(library));
-      await oneDriveAdapter.save(snapshot);
-      await refreshCloudVersion();
-      autoSyncBaseline = librarySignature(snapshot);
-      autoSyncDirty = false;
-      setStatus(byId('oneDriveStatus'), syncText('manualUpload'), 'success');
-      showSyncNotice(syncText('manualUpload'));
-    } catch (error) {
-      const message = `${syncText('uploadFail')}${error.message}`;
-      setStatus(byId('oneDriveStatus'), message, 'error');
-      showSyncNotice(message, 'error');
-    }
-  });
-
-  byId('downloadOneDrive').addEventListener('click', async () => {
-    if (!oneDriveAdapter || !confirm(syncText('confirm'))) return;
-    showSyncNotice(syncText('working'), 'working', true);
-    try {
-      const remoteLibrary = await oneDriveAdapter.load();
-      replaceLibrary(remoteLibrary);
-      await refreshCloudVersion();
-      autoSyncBaseline = librarySignature(remoteLibrary);
-      autoSyncDirty = false;
-      if (workspaceAdapter) await queueWorkspaceSave(remoteLibrary);
-      setStatus(byId('oneDriveStatus'), syncText('manualDownload'), 'success');
-      showSyncNotice(syncText('manualDownload'));
-    } catch (error) {
-      const message = `${syncText('downloadFail')}${error.message}`;
-      setStatus(byId('oneDriveStatus'), message, 'error');
-      showSyncNotice(message, 'error');
-    }
+  byId('uploadOneDrive').addEventListener('click', () => { void syncWithCloud('upload'); });
+  byId('downloadOneDrive').addEventListener('click', () => {
+    if (oneDriveAdapter && confirm(syncText('confirm'))) void syncWithCloud('download');
   });
   updateOneDriveUI();
   configureAutomaticSync();
@@ -9240,18 +9827,15 @@
 
   function applyLanLibrary(nextLibrary) {
     replaceLibrary(nextLibrary);
-    if (workspaceAdapter) return queueWorkspaceSave(nextLibrary);
-    return Promise.resolve();
+    if (!workspaceAdapter) return Promise.resolve();
+    workspaceDirty = true;
+    return queueWorkspaceSave(nextLibrary).catch(error => { reportWorkspaceSaveFailure(error); throw error; });
   }
 
   // 把收到的数据保存为一个全新的本地行记数据档案；switchOpen 时切换过去。
   async function lanCopyBundleAsProfile(bundle, baseName, switchOpen = true) {
     const snapshot = parsePortableDataFolderBundle(bundle);
-    const profile = { id: uid(), name: uniqueProfileName(baseName || profileText('newName')), storage: 'local', label: localProfileLocation(), noteCount: 0, todoCount: 0, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
-    profileStats(profile, snapshot);
-    dataProfiles.push(profile);
-    saveDataProfileRegistry();
-    await createLocalProfileAdapter(profile).save(snapshot);
+    const profile = await saveSnapshotAsProfile(snapshot, baseName || profileText('newName'));
     if (switchOpen) await activateDataProfile(profile.id, { notify: false });
     lanProfilesChangedHook?.();
     return profile;
@@ -9263,7 +9847,7 @@
     const isActive = target.id === activeDataProfile()?.id;
     if (steps && backupIndex >= 0) await steps.active(backupIndex);
     const currentSnapshot = isActive ? library : await loadDataProfileSnapshot(target, false);
-    const backup = await lanBridge.backupLocal(createPortableDataFolderBundle(clearLegacyTags(JSON.parse(JSON.stringify(currentSnapshot)))), target.name);
+    const backup = await lanBridge.backupLocal(createPortableDataFolderBundle(currentSnapshot), target.name);
     if (steps && backupIndex >= 0) steps.done(backupIndex, lanText('backupDoneAt', backup.path));
     if (steps && writeIndex >= 0) await steps.active(writeIndex);
     const nextLibrary = parsePortableDataFolderBundle(bundle);
@@ -9271,7 +9855,7 @@
       await applyLanLibrary(nextLibrary);
     } else {
       const adapter = await adapterForDataProfile(target, false);
-      await adapter.save(clearLegacyTags(JSON.parse(JSON.stringify(nextLibrary))));
+      await adapter.save(nextLibrary);
       profileStats(target, nextLibrary);
       saveDataProfileRegistry();
       lanProfilesChangedHook?.();
@@ -9640,7 +10224,7 @@
             const profile = dataProfileById(step.profileId) || activeDataProfile();
             if (!profile) continue;
             const snapshot = profile.id === activeDataProfile()?.id ? library : await loadDataProfileSnapshot(profile, false);
-            const backup = await lanBridge.backupLocal(createPortableDataFolderBundle(clearLegacyTags(JSON.parse(JSON.stringify(snapshot)))), profile.name);
+            const backup = await lanBridge.backupLocal(createPortableDataFolderBundle(snapshot), profile.name);
             notice(lanText('autoBackupDone', profile.name) + (backup?.path ? ` ${backup.path}` : ''));
           } else if (step.type === 'conflict') {
             // 冲突检查作用于其后第一个收发步骤的覆盖目标：目标规模与上次
@@ -10108,7 +10692,7 @@
         const profile = dataProfileById(payload.profileId);
         if (!profile) throw new Error('profile missing');
         const snapshot = await loadDataProfileSnapshot(profile, false);
-        const bundle = createPortableDataFolderBundle(clearLegacyTags(JSON.parse(JSON.stringify(snapshot))));
+        const bundle = createPortableDataFolderBundle(snapshot);
         await lanBridge.provideBundle(payload.requestId, { ok: true, bundle });
         showSyncNotice(lanText('fetchedNotice', profile.name), 'info');
       } catch (error) {
@@ -10604,17 +11188,11 @@
       webDavAdapter = null;
       setStatus(byId('oneDriveStatus'), error.message, 'error');
     }
-    activateSelectedCloudAdapter(true);
+    activateSelectedCloudAdapter();
     if (oneDriveAdapter) {
-      autoSyncBaseline = librarySignature();
-      autoSyncDirty = false;
       updateOneDriveUI(syncText('webDavStored'));
       configureAutomaticSync();
-      if (uiSettings.autoSync) setTimeout(() => runAutomaticSync('interval'), 450);
-      else {
-        try { await refreshCloudVersion(); }
-        catch (error) { setStatus(byId('oneDriveStatus'), error.message, 'error'); }
-      }
+      if (uiSettings.autoSync) setTimeout(runAutomaticSync, 450);
     } else updateOneDriveUI();
   }
   restoreFolderConnections();

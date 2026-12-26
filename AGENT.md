@@ -59,6 +59,11 @@ docs/                      `npm run build:pages` 的产物（GitHub Pages），�
 - **列表卡片**：`itemCardMarkup(item, { active, index, animate })` 是主列表与并排副窗格共用的唯一卡片标记函数，改卡片样式只改这一处。
 - **DOM 约定**：所有节点都靠固定 id 取用（`#itemList`、`#editorPane`、`#viewTitle`、`#itemCountLabel`…）。新增界面时优先在 `App.vue` 里加静态标记、由模块按 id 绑定，不要在 JS 里拼整页结构。
 - **持久化**：`localStorage` 键——`acta.library.v1`（正文数据）、`acta.settings.v1`（用户偏好）、`acta.interface.settings.v1`（界面设置，桌面端另镜像到数据文件夹的 `settings.json`）、`acta.tabs.v1`（标签页布局，v2 结构：`{ version, activeId, sideActiveId, sideOpen, tabs:[{ id, group, state }] }`，设备本地，不随档案同步；旧版只有 `splitId` 的布局在启动时迁移成右侧窗格）。数据档案格式为 v4：`acta-manifest.json`、`classifications.json`、`notes/`、`todos/`、`boards/`，通道共有五条（见 `2026-10-26` 的工作记忆），改动档案结构要同时改 Rust、WebDAV 与 Android 插件。
+- **内容安全**（v4.4.0）：桌面写档案一律走 `write_file_atomic`（同目录临时文件 → 改名替换），安卓 SAF 不能原子替换，用私有目录的待写日志补完；清理旧文件只删「上一份清单登记过」的。读档案时缺失 / 损坏的单个文件跳过，经 bundle 的 `damaged` / `missing` 上报，`salvagePortableBundle` 处理，保存时用 `skippedFiles` 与清单保留它们——**不得把读不出来当成已删除**
+- **网盘同步**：唯一入口 `syncWithCloud(mode)`，判断都在 `reconcileCloud`；上次对齐的内容指纹与网盘版本存 `acta.sync.state.v1`（按网盘位置，绑定一个档案）。任何用外部内容替换当前内容的新入口都要先 `keepCopyBeforeOverwrite`，且耗时操作结束后用 `libraryRevision` 确认期间没有新编辑
+- **历史与快照**：读取档案不改运行时历史，历史挂在快照上（`attachHistory`），由 `replaceLibrary` 换入。需要用户处理的问题用常驻提示条 `setAppAlert`，不要只写状态行
+- **备份**：`backups/` 根目录为手动备份（不轮换）；`backups/auto/` 下 `daily-` 每档案留 7 份、`sync-` 留 10 份；`backups/lan-sync/` 为局域网覆盖前的备份
+- **版本号**：测试版写 `x.y.z-beta.N`。APK `versionCode` = 主 2 位 + 次 2 位 + 修订 2 位 + 渠道 2 位（beta 01–89、rc 91–98、正式版 99），由 `android/app/build.gradle` 从 `package.json` 计算，写法不合规时构建失败
 
 ## 4. 功能地图
 

@@ -241,23 +241,10 @@ fn pick_asset<'a>(assets: &'a [ReleaseAsset], version: &str) -> Option<&'a Relea
         .or_else(|| assets.iter().find(|asset| release_asset_filter(&asset.name)))
 }
 
-fn notes_preview(body: &str) -> String {
-    let condensed: Vec<&str> = body
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .take(3)
-        .collect();
-    let text = condensed.join("；");
-    if text.chars().count() > 160 {
-        format!("{}…", text.chars().take(160).collect::<String>())
-    } else {
-        text
-    }
-}
+/// 完整更新说明的长度上限：正常一版几千字，这里只防异常超大的正文。
+const NOTES_MAX_CHARS: usize = 20_000;
 
-/// 版本列表里的更新说明：保留换行与条目（前端按行渲染），只做长度封顶。
-/// 与 notes_preview 的「三条摘要」不同，这里要让人看清每个版本改了什么。
+/// 更新说明：原样保留 Markdown（前端负责排版），只做长度封顶。
 fn notes_excerpt(body: &str, max_chars: usize) -> String {
     let text = body.trim();
     if text.chars().count() > max_chars {
@@ -388,7 +375,7 @@ pub async fn check_for_update(app: AppHandle, channel: Option<String>) -> Result
     Ok(Some(UpdateInfo {
         prerelease: release.prerelease || version_tag.contains('-'),
         version: version_tag,
-        notes: notes_preview(&release.body),
+        notes: notes_excerpt(&release.body, NOTES_MAX_CHARS),
         asset_name: asset.name,
         size: asset.size,
         url: asset.browser_download_url,
@@ -426,7 +413,7 @@ pub async fn list_releases(channel: Option<String>) -> Result<Vec<ReleaseEntry>,
                 version,
                 html_url: release.html_url,
                 published_at: release.published_at,
-                notes: notes_excerpt(&release.body, 600),
+                notes: notes_excerpt(&release.body, NOTES_MAX_CHARS),
                 prerelease,
                 asset_name: asset.name,
                 size: asset.size,
@@ -584,6 +571,32 @@ fn wizard_stage() -> String {
     WIZARD_STAGE.lock().map(|stage| stage.clone()).unwrap_or_default()
 }
 
+/// 向导页面要展示的版本信息；任务单读不出来时返回空值，由阶段事件报错。
+#[tauri::command]
+fn wizard_info(manifest: tauri::State<'_, WizardManifest>) -> serde_json::Value {
+    let parsed = fs::read_to_string(&manifest.0)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<UpdateManifest>(&raw).ok());
+    json!({
+        "version": parsed.as_ref().map(|value| value.version.clone()).unwrap_or_default(),
+        "from": parsed.as_ref().map(|value| value.from_version.clone()).unwrap_or_default(),
+        "platform": std::env::consts::OS,
+    })
+}
+
+/// 安装失败时打开已下载安装包所在的文件夹，供手动安装。
+#[tauri::command]
+fn wizard_open_folder() -> Result<(), String> {
+    let program = if cfg!(target_os = "windows") { "explorer" } else { "/usr/bin/open" };
+    Command::new(program)
+        .arg(update_work_dir())
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+struct WizardManifest(PathBuf);
+
 fn set_stage(app: &AppHandle, stage: &str, message: &str) {
     if let Ok(mut guarded) = WIZARD_STAGE.lock() {
         *guarded = format!("{stage}|{message}");
@@ -595,7 +608,8 @@ fn set_stage(app: &AppHandle, stage: &str, message: &str) {
 /// 出现）。generate_context! 在 lib.rs 只展开一次，context 由那里传入。
 pub fn build_wizard_app(context: tauri::Context<tauri::Wry>, manifest_path: PathBuf) -> tauri::App<tauri::Wry> {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![wizard_stage])
+        .invoke_handler(tauri::generate_handler![wizard_stage, wizard_info, wizard_open_folder])
+        .manage(WizardManifest(manifest_path.clone()))
         .setup(move |app| {
             // 与主应用共用便携 WebView2 数据目录，避免向导又在系统 AppData
             // 里生成 EBWebView（同运行时版本下多进程共享是受支持的场景）。
@@ -607,7 +621,7 @@ pub fn build_wizard_app(context: tauri::Context<tauri::Wry>, manifest_path: Path
                 WebviewUrl::App("index.html".into()),
             )
             .title("Acta · 更新")
-            .inner_size(440.0, 250.0)
+            .inner_size(460.0, 400.0)
             .resizable(false)
             .maximizable(false)
             .minimizable(false)
@@ -658,9 +672,8 @@ fn install_worker(app: AppHandle, manifest_path: PathBuf) {
                     }
                     std::thread::sleep(Duration::from_millis(500));
                 }
-                set_stage(&handle, "error", "更新已完成，但新版本未能自动启动，请手动打开 Acta。");
-                std::thread::sleep(Duration::from_secs(8));
-                handle.exit(0);
+                // 装好了只是没自己打开：不算失败，窗口留着等用户看完自己关。
+                set_stage(&handle, "manual", "");
             });
         }
         Err(error) => set_stage(&app, "error", &error),
@@ -693,8 +706,9 @@ fn launched_running(target: &Path) -> bool {
     }
     #[cfg(not(target_os = "windows"))]
     {
+        // 认程序本体的路径：只搜「Acta.app」会把负责启动它的 sh 命令也算进去。
         Command::new("pgrep")
-            .args(["-f", &image])
+            .args(["-f", &format!("{image}/Contents/MacOS/")])
             .output()
             .map(|output| {
                 String::from_utf8_lossy(&output.stdout)
@@ -915,7 +929,7 @@ fn install_macos(app: &AppHandle, manifest: &UpdateManifest) -> Result<String, S
                 let _ = fs::set_permissions(&script, fs::Permissions::from_mode(0o755));
                 match Command::new("/usr/bin/open").arg(&script).spawn() {
                     Ok(_) => {
-                        set_stage(app, "repair", "请在弹出的终端窗口中输入密码完成修复…");
+                        set_stage(app, "terminal", "请在弹出的终端窗口中输入密码完成修复…");
                         if !wait_quarantine_cleared(&manifest.target, REPAIR_WAIT) {
                             message = "修复脚本未完成，新版本可能无法启动；请稍后手动运行修复脚本。".into();
                         }
@@ -964,7 +978,7 @@ fn install_bundle(app: &AppHandle, source_app: &Path, target: &Path) -> Result<(
     match (remove, copy) {
         (Ok(()), Ok(())) if target.is_dir() => Ok(()),
         _ => {
-            set_stage(app, "install", "需要管理员权限完成安装，请在弹窗中确认…");
+            set_stage(app, "admin", "需要管理员权限完成安装，请在弹窗中确认…");
             let script = format!("rm -rf {destination} && cp -R {source} {destination}");
             let apple_script = format!("do shell script \"{}\" with administrator privileges", script);
             let output = Command::new("osascript")

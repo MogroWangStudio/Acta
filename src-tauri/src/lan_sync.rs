@@ -34,6 +34,7 @@ const LAN_APPLY_WAIT: Duration = Duration::from_secs(240);
 // 按需读取档案：前端加载并打包一个档案的最长等待时间。
 const LAN_FETCH_WAIT: Duration = Duration::from_secs(60);
 const LAN_BACKUP_KEEP: usize = 10;
+const DAILY_BACKUP_KEEP: usize = 7;
 const LAN_INCOMING_EVENT: &str = "lan-sync://incoming";
 const LAN_DATA_EVENT: &str = "lan-sync://data";
 const LAN_FETCH_EVENT: &str = "lan-sync://fetch";
@@ -1324,6 +1325,26 @@ fn prune_old_backups(backups: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// 自动备份（daily / sync）按档案分别轮换：名字是 <前缀><时间戳>-<档案>，
+// 同一档案只留最近 keep 份，某个档案频繁备份不会挤掉别的档案。
+fn prune_profile_backups(backups: &Path, prefix: &str, profile: &str, keep: usize) {
+    let Ok(read) = fs::read_dir(backups) else { return };
+    let mut names: Vec<String> = read
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            name.strip_prefix(prefix)
+                .and_then(|rest| rest.get(15..))
+                .is_some_and(|rest| rest.strip_prefix('-') == Some(profile))
+        })
+        .collect();
+    names.sort();
+    let excess = names.len().saturating_sub(keep);
+    for name in names.into_iter().take(excess) {
+        let _ = fs::remove_dir_all(backups.join(name));
+    }
+}
+
 // 把当前数据备份成一份标准数据档案文件夹（与"读取现有档案"兼容）。
 // LAN 同步的安全备份与用户手动备份共用这一套写法，区别只有落点、命名
 // 前缀与是否参与轮换清理。
@@ -1355,7 +1376,10 @@ fn write_backup_folder(
         directory = backups.join(format!("{prefix}{stamp}-{suffix}-{profile}"));
         suffix += 1;
     }
-    super::write_portable_data_folder(&directory, bundle)?;
+    if let Err(error) = super::write_portable_data_folder(&directory, bundle) {
+        let _ = fs::remove_dir_all(&directory); // 半份备份不留
+        return Err(error);
+    }
     if prune {
         let _ = prune_old_backups(&backups);
     }
@@ -1384,16 +1408,49 @@ pub async fn lan_sync_backup_local(
 }
 
 // 手动备份（行记数据 → 立即备份）：落在 backups/ 根目录，命名
-// <时间戳>-<档案>。不参与 LAN 备份的轮换清理——用户主动按下存下的那份
-// 不该被后续的同步悄悄删掉。list_data_backups 两种命名都能列出。
+// <时间戳>-<档案>，不参与任何轮换——用户主动存下的那份不该被悄悄删掉。
+// 自动备份落在 backups/auto/：daily 是每日备份，sync 是网盘内容覆盖本机 /
+// 本机覆盖网盘之前的备份，各自按档案轮换。
 pub async fn create_data_backup(
     app: AppHandle,
     bundle: Value,
     profile_name: String,
+    kind: Option<String>,
 ) -> Result<LanBackupResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        write_backup_folder(&app, &bundle, &profile_name, None, "", false)
+        let (prefix, keep) = match kind.as_deref() {
+            Some("daily") => ("daily-", DAILY_BACKUP_KEEP),
+            Some("sync") => ("sync-", LAN_BACKUP_KEEP),
+            _ => return write_backup_folder(&app, &bundle, &profile_name, None, "", false),
+        };
+        let result = write_backup_folder(&app, &bundle, &profile_name, Some("auto"), prefix, false)?;
+        if let Some(backups) = Path::new(&result.path).parent() {
+            prune_profile_backups(backups, prefix, &sanitized_profile_name(&profile_name), keep);
+        }
+        Ok(result)
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+
+    #[test]
+    fn rotation_keeps_recent_backups_per_profile() {
+        let folder = std::env::temp_dir().join(format!("acta-rotate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        for day in 10..19 {
+            fs::create_dir_all(folder.join(format!("daily-202612{day}-090000-工作"))).unwrap();
+        }
+        fs::create_dir_all(folder.join("daily-20261201-090000-生活")).unwrap();
+        fs::create_dir_all(folder.join("20261201-090000-工作")).unwrap();
+        prune_profile_backups(&folder, "daily-", "工作", 7);
+        assert!(!folder.join("daily-20261211-090000-工作").exists());
+        assert!(folder.join("daily-20261212-090000-工作").exists());
+        assert!(folder.join("daily-20261201-090000-生活").exists());
+        assert!(folder.join("20261201-090000-工作").exists());
+        fs::remove_dir_all(folder).unwrap();
+    }
 }

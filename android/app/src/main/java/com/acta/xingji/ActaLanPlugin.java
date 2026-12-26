@@ -77,6 +77,7 @@ public class ActaLanPlugin extends Plugin {
     private static final long LAN_APPLY_WAIT_MS = 240000L;
     private static final long LAN_FETCH_WAIT_MS = 60000L;
     private static final int LAN_BACKUP_KEEP = 10;
+    private static final int DAILY_BACKUP_KEEP = 7;
     // Capacitor 桥单次传递超大 JSON 会显著卡顿甚至失败：跨桥数据一律分块。
     private static final int LAN_BRIDGE_INLINE_LIMIT = 1500000;
     private static final int LAN_BRIDGE_CHUNK_CHARS = 400000;
@@ -1144,34 +1145,45 @@ public class ActaLanPlugin extends Plugin {
     public void backupLocal(final PluginCall call) {
         final JSONObject bundle = call.getObject("bundle");
         final String profileName = call.getString("profileName", "行记数据");
+        // kind：daily 每日备份、sync 网盘互相覆盖前的备份，落在 auto/ 并按档案
+        // 轮换；manual 用户主动存的不轮换；不传为局域网同步覆盖前的备份。
+        final String kind = call.getString("kind", "lan");
         if (bundle == null) {
             call.reject("这不是有效的 Acta 完整数据档案");
             return;
         }
         Thread worker = new Thread(() -> {
+            File created = null;
             try {
                 Context context = getContext().getApplicationContext();
                 File base = context.getExternalFilesDir(null);
                 if (base == null) base = context.getFilesDir();
-                File backups = new File(new File(base, "backups"), "lan-sync");
+                boolean automatic = "daily".equals(kind) || "sync".equals(kind);
+                boolean manual = "manual".equals(kind);
+                String prefix = automatic ? kind + "-" : manual ? "" : "lan-";
+                File root = new File(base, "backups");
+                File backups = manual ? root : new File(root, automatic ? "auto" : "lan-sync");
                 if (!backups.exists() && !backups.mkdirs()) {
                     call.reject("无法创建备份文件夹");
                     return;
                 }
                 String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
                 String profile = sanitizedProfileName(profileName);
-                File directory = new File(backups, "lan-" + stamp + "-" + profile);
+                File directory = new File(backups, prefix + stamp + "-" + profile);
                 int suffix = 2;
                 while (directory.exists()) {
-                    directory = new File(backups, "lan-" + stamp + "-" + suffix + "-" + profile);
+                    directory = new File(backups, prefix + stamp + "-" + suffix + "-" + profile);
                     suffix++;
                 }
                 if (!directory.mkdirs()) {
                     call.reject("无法创建备份文件夹");
                     return;
                 }
+                created = directory;
                 writeBundleFiles(directory, bundle);
-                pruneOldBackups(backups);
+                created = null;
+                if (automatic) pruneProfileBackups(backups, prefix, profile, "daily".equals(kind) ? DAILY_BACKUP_KEEP : LAN_BACKUP_KEEP);
+                else if (!manual) pruneOldBackups(backups);
                 long bytes = directorySize(directory);
                 JSONObject files = bundle.optJSONObject("files");
                 JSONObject manifest = files == null ? null : files.optJSONObject(DATA_MANIFEST_FILE);
@@ -1183,6 +1195,7 @@ public class ActaLanPlugin extends Plugin {
                 response.put("createdAt", new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.ROOT).format(new Date()));
                 call.resolve(response);
             } catch (Exception error) {
+                if (created != null) deleteRecursively(created); // 半份备份不留
                 call.reject("备份失败：" + error.getMessage());
             }
         }, "acta-lan-backup");
@@ -1198,12 +1211,11 @@ public class ActaLanPlugin extends Plugin {
         return base == null ? null : new File(base, "backups");
     }
 
-    // 备份目录名：lan-<时间戳>-<档案名>（LAN 同步覆盖前的自动备份）或
-    // <时间戳>-<档案名>（恢复前的安全备份）。两种都认；用户随手放进来的
+    // 备份目录名：[lan-|daily-|sync-]<时间戳>-<档案名>。用户随手放进来的
     // 文件夹不当作备份。
     private static boolean looksLikeBackupDirectory(File directory) {
         String name = directory.getName();
-        return name.startsWith("lan-") || name.matches("^\\d{8}-\\d{6}.*");
+        return name.matches("^(lan-|daily-|sync-)?\\d{8}-\\d{6}.*");
     }
 
     private static int countBoardFiles(File directory, JSONObject manifest) {
@@ -1226,7 +1238,7 @@ public class ActaLanPlugin extends Plugin {
                 File backupsRoot = backupsBaseDir();
                 JSONArray entries = new JSONArray();
                 if (backupsRoot != null && backupsRoot.isDirectory()) {
-                    File[] roots = { new File(backupsRoot, "lan-sync"), backupsRoot };
+                    File[] roots = { new File(backupsRoot, "lan-sync"), new File(backupsRoot, "auto"), backupsRoot };
                     java.util.Set<String> seen = new java.util.HashSet<>();
                     for (File root : roots) {
                         File[] children = root.listFiles();
@@ -1282,7 +1294,7 @@ public class ActaLanPlugin extends Plugin {
                 File backupsRoot = backupsBaseDir();
                 if (backupsRoot == null) throw new Exception("备份文件夹不可用");
                 File directory = new File(path).getCanonicalFile();
-                if (!directory.getPath().startsWith(backupsRoot.getCanonicalFile().getPath())) {
+                if (!directory.getPath().startsWith(backupsRoot.getCanonicalFile().getPath() + File.separator)) {
                     throw new Exception("只能恢复软件数据文件夹内的备份");
                 }
                 if (!directory.isDirectory()) throw new Exception("备份不存在或已被删除");
@@ -1304,6 +1316,33 @@ public class ActaLanPlugin extends Plugin {
                 call.reject("读取备份失败：" + error.getMessage());
             }
         }, "acta-backup-read");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    @PluginMethod
+    public void deleteBackups(final PluginCall call) {
+        final JSONArray paths = call.getArray("paths");
+        Thread worker = new Thread(() -> {
+            try {
+                File backupsRoot = backupsBaseDir();
+                if (backupsRoot == null || paths == null) throw new Exception("备份文件夹不可用");
+                JSONArray deleted = new JSONArray();
+                for (int index = 0; index < paths.length(); index++) {
+                    String path = paths.optString(index);
+                    File directory = new File(path).getCanonicalFile();
+                    if (!directory.getPath().startsWith(backupsRoot.getCanonicalFile().getPath() + File.separator)) continue;
+                    if (!directory.isDirectory() || !looksLikeBackupDirectory(directory)) continue;
+                    deleteRecursively(directory);
+                    if (!directory.exists()) deleted.put(path);
+                }
+                JSObject response = new JSObject();
+                response.put("deleted", deleted);
+                call.resolve(response);
+            } catch (Exception error) {
+                call.reject("删除备份失败：" + error.getMessage());
+            }
+        }, "acta-backup-delete");
         worker.setDaemon(true);
         worker.start();
     }
@@ -1336,6 +1375,19 @@ public class ActaLanPlugin extends Plugin {
         files.put(CLASSIFICATIONS_FILE, new JSONObject(readBackupFileText(new File(directory, CLASSIFICATIONS_FILE))));
         File notesDirectory = new File(directory, "notes");
         File todosDirectory = new File(directory, "todos");
+        // 4.4.0 之前的手机备份把整组笔记 / 待办各写成了一个文件（文件名就叫
+        // notes、todos、boards）：原样读回来，旧备份同样可以恢复。
+        if (notesDirectory.isFile()) {
+            for (String name : new String[] { "notes", "todos", "boards", "boards.json" }) {
+                File packed = new File(directory, name);
+                if (packed.isFile()) files.put(name, new JSONObject(readBackupFileText(packed)));
+            }
+            JSONObject packedBundle = new JSONObject();
+            packedBundle.put("format", "acta-data-folder-bundle");
+            packedBundle.put("version", manifest.optInt("version", 2));
+            packedBundle.put("files", files);
+            return packedBundle;
+        }
         JSONObject noteFiles = new JSONObject();
         JSONArray noteEntries = manifest.optJSONArray("notes");
         if (noteEntries != null) {
@@ -1840,21 +1892,51 @@ public class ActaLanPlugin extends Plugin {
         return trimmed.length() > 40 ? trimmed.substring(0, 40) : trimmed;
     }
 
+    // 与标准数据档案同一结构：notes / todos / boards 是文件夹，每条一个文件；
+    // 清单最后写。
     private static void writeBundleFiles(File directory, JSONObject bundle) throws Exception {
         JSONObject files = bundle.optJSONObject("files");
         if (files == null) throw new Exception("数据包缺少 files 字段");
         Iterator<String> keys = files.keys();
         while (keys.hasNext()) {
             String key = keys.next();
-            File file = new File(directory, key);
-            File parent = file.getParentFile();
-            if (parent != null && !parent.exists() && !parent.mkdirs()) throw new Exception("无法创建备份子文件夹：" + key);
+            if (DATA_MANIFEST_FILE.equals(key)) continue;
             Object value = files.get(key);
-            String content = value instanceof String ? (String) value : String.valueOf(value);
-            try (FileOutputStream output = new FileOutputStream(file)) {
-                output.write(content.getBytes(StandardCharsets.UTF_8));
+            if (!"notes".equals(key) && !"todos".equals(key) && !"boards".equals(key)) {
+                writeBackupFile(directory, key, value);
+                continue;
+            }
+            File collection = new File(directory, key);
+            if (!collection.isDirectory() && !collection.mkdirs()) throw new Exception("无法创建备份子文件夹：" + key);
+            if (!(value instanceof JSONObject)) throw new Exception("数据包内容无效：" + key);
+            Iterator<String> names = ((JSONObject) value).keys();
+            while (names.hasNext()) {
+                String name = names.next();
+                writeBackupFile(collection, name, ((JSONObject) value).get(name));
             }
         }
+        writeBackupFile(directory, DATA_MANIFEST_FILE, files.getJSONObject(DATA_MANIFEST_FILE));
+    }
+
+    private static void writeBackupFile(File directory, String name, Object value) throws Exception {
+        if (!name.matches("[A-Za-z0-9._-]+") || name.startsWith(".")) throw new Exception("数据包包含无效的文件名：" + name);
+        String content = value instanceof String ? (String) value : value instanceof JSONObject ? ((JSONObject) value).toString(2) : String.valueOf(value);
+        try (FileOutputStream output = new FileOutputStream(new File(directory, name))) {
+            output.write(content.getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private static void pruneProfileBackups(File backups, String prefix, String profile, int keep) {
+        File[] entries = backups.listFiles();
+        if (entries == null) return;
+        List<File> directories = new ArrayList<>();
+        for (File entry : entries) {
+            String name = entry.getName();
+            if (entry.isDirectory() && name.startsWith(prefix) && name.length() > prefix.length() + 15
+                && name.substring(prefix.length() + 15).equals("-" + profile)) directories.add(entry);
+        }
+        directories.sort((left, right) -> left.getName().compareTo(right.getName()));
+        for (int index = 0; index < directories.size() - keep; index++) deleteRecursively(directories.get(index));
     }
 
     private static long directorySize(File directory) {

@@ -10,16 +10,18 @@
 
   // 与 renderer.js / interface.js 一致的语言全局（interface.js 会同步 settings.language）。
   // settings 是 renderer.js 的顶层 let（不挂 window），裸标识符可达。
-  const language = () => (settings?.language === 'zh' ? 'zh' : settings?.language === 'zh-Hant' ? 'zh-Hant' : 'en'); // ja/ko/fr/de/es/ru 暂用英文文案
+  const language = () => (settings?.language === 'zh' ? (interfaceLanguageIsTraditional() ? 'zh-Hant' : 'zh') : 'en'); // ja/ko/fr/de/es/ru 暂用英文文案
   const copy = {
     zh: {
       title: '发现新版本',
-      ask: '是否下载并安装 v{version}？安装会在应用关闭后由更新向导自动完成。',
+      ask: '下载完成后 Acta 会关闭并自动装好新版本，笔记和待办不受影响。',
+      failedTitle: '更新没有完成',
+      retry: '重试',
       downloading: '正在下载更新包…',
       restart: '下载完成，安装包已就绪。现在重启以完成更新吗？',
       countdown: '{sec} 秒后自动重启安装…',
       restarting: '正在准备重启更新…',
-      failed: '更新失败：{detail}',
+      failed: '{detail}',
       notesEmpty: '（暂无更新说明）',
       prerelease: '测试版',
       later: '稍后',
@@ -31,12 +33,14 @@
     },
     en: {
       title: 'Update available',
-      ask: 'Download and install v{version} now? An update wizard finishes the install after the app quits.',
+      ask: 'After the download, Acta closes and installs the new version automatically. Your notes and tasks are not affected.',
+      failedTitle: 'The update did not finish',
+      retry: 'Try again',
       downloading: 'Downloading the update…',
       restart: 'Download complete and ready to install. Restart now to update?',
       countdown: 'Auto-restarting to install in {sec}s…',
       restarting: 'Preparing to restart…',
-      failed: 'Update failed: {detail}',
+      failed: '{detail}',
       notesEmpty: '(no release notes)',
       prerelease: 'Beta',
       later: 'Later',
@@ -48,12 +52,14 @@
     },
     'zh-Hant': {
       title: '發現新版本',
-      ask: '是否下載並安裝 v{version}？安裝會在應用關閉後由更新精靈自動完成。',
+      ask: '下載完成後 Acta 會關閉並自動裝好新版本，筆記和待辦不受影響。',
+      failedTitle: '更新沒有完成',
+      retry: '重試',
       downloading: '正在下載更新包…',
       restart: '下載完成，安裝包已就緒。現在重啟以完成更新嗎？',
       countdown: '{sec} 秒後自動重啟安裝…',
       restarting: '正在準備重啟…',
-      failed: '更新失敗：{detail}',
+      failed: '{detail}',
       notesEmpty: '（暫無更新說明）',
       prerelease: '測試版',
       later: '稍後',
@@ -79,40 +85,13 @@
   const ensureDialog = () => {
     if (dialog) return dialog;
     dialog = document.createElement('dialog');
-    dialog.className = 'acta-updater-dialog';
-    dialog.innerHTML = `
-      <style>
-        .acta-updater-dialog { border: 0; padding: 0; border-radius: 16px; background: #f6f2e9; color: #3a3126;
-          box-shadow: 0 18px 60px rgba(40, 32, 20, .28); width: min(400px, calc(100vw - 48px)); }
-        .acta-updater-dialog::backdrop { background: rgba(30, 24, 15, .42); }
-        .acta-updater-card { padding: 22px 24px 20px; }
-        .acta-updater-card h3 { margin: 0 0 8px; font-size: 17px; }
-        .acta-updater-card .acta-updater-version { margin: 0 0 10px; font-size: 13px; font-weight: 600; color: #8a7d68; }
-        .acta-updater-card .acta-updater-notes { margin: 0 0 14px; font-size: 12.5px; line-height: 1.6; color: #6f6350;
-          max-height: 96px; overflow: auto; white-space: pre-line; }
-        .acta-updater-card .acta-updater-track { height: 6px; border-radius: 3px; background: #ded6c3; overflow: hidden; margin-bottom: 8px; }
-        .acta-updater-card .acta-updater-bar { height: 100%; width: 0; border-radius: 3px; background: #6f6350; transition: width .25s ease; }
-        .acta-updater-card .acta-updater-percent { margin: 0 0 16px; font-size: 12px; color: #8a7d68; min-height: 16px; }
-        .acta-updater-card .acta-updater-actions { display: flex; justify-content: flex-end; gap: 10px; }
-        .acta-updater-card button { border: 0; border-radius: 9px; padding: 8px 18px; font-size: 13px; cursor: pointer;
-          background: #4a4036; color: #f6f2e9; }
-        .acta-updater-card button:hover { background: #3a3126; }
-        .acta-updater-card button.secondary { background: transparent; color: #6f6350; }
-        .acta-updater-card button.secondary:hover { background: rgba(74, 64, 54, .08); }
-        .acta-updater-card button:disabled { opacity: .45; cursor: default; }
-        .acta-updater-card.is-error button.secondary { display: none; }
-      </style>
-      <div class="acta-updater-card">
-        <h3 class="acta-updater-title"></h3>
-        <p class="acta-updater-version"></p>
-        <p class="acta-updater-notes"></p>
-        <div class="acta-updater-track" hidden><div class="acta-updater-bar"></div></div>
-        <p class="acta-updater-percent"></p>
-        <div class="acta-updater-actions">
-          <button type="button" class="secondary"></button>
-          <button type="button" class="primary"></button>
-        </div>
-      </div>`;
+    dialog.className = 'relation-dialog acta-updater-dialog';
+    dialog.innerHTML = updateDialogMarkup();
+    // 关闭即停掉倒计时：窗口都关了还自动重启会吓人一跳。
+    dialog.addEventListener('close', () => {
+      stopCountdown();
+      if (state !== 'download' && state !== 'restarting') state = 'idle';
+    });
     document.body.appendChild(dialog);
     return dialog;
   };
@@ -120,35 +99,36 @@
   const render = (mode, info, extra = {}) => {
     state = mode;
     const card = ensureDialog();
-    const title = card.querySelector('.acta-updater-title');
-    const version = card.querySelector('.acta-updater-version');
-    const notes = card.querySelector('.acta-updater-notes');
-    const track = card.querySelector('.acta-updater-track');
-    const bar = card.querySelector('.acta-updater-bar');
-    const percent = card.querySelector('.acta-updater-percent');
-    const secondary = card.querySelector('button.secondary');
-    const primary = card.querySelector('button.primary');
+    const find = selector => card.querySelector(selector);
+    const secondary = find('.acta-updater-actions .secondary');
+    const primary = find('.acta-updater-actions .primary');
+    const counting = mode === 'ready' && extra.countdownLeft > 0;
+    const message = mode === 'error' ? text('failed', { detail: extra.detail || '' })
+      : mode === 'ready' ? text(counting ? 'countdown' : 'restart', { sec: extra.countdownLeft })
+      : text({ ask: 'ask', download: 'downloading', restarting: 'restarting' }[mode] || 'ask');
 
-    title.textContent = mode === 'error' ? text('failed', { detail: extra.detail || '' }) : text('title');
+    card.dataset.mode = mode;
+    find('.acta-updater-title').textContent = text(mode === 'error' ? 'failedTitle' : 'title');
     // 测试通道收到的预发布版本在版本号旁标注，避免误当成正式版。
-    version.textContent = info ? `v${info.version}${info.prerelease ? ` · ${text('prerelease')}` : ''}` : '';
-    notes.textContent = info ? (info.notes || text('notesEmpty')) : '';
-    notes.hidden = !info;
-
-    track.hidden = mode !== 'download';
-    percent.textContent = extra.percentText || (mode === 'ready' ? text(extra.countdownLeft > 0 ? 'countdown' : 'restart', { sec: extra.countdownLeft }) : '');
-    if (mode === 'download') bar.style.width = `${extra.percent || 0}%`;
+    const current = String(document.getElementById('aboutVersion')?.textContent || '').trim();
+    find('.acta-updater-version').textContent = info ? `v${current} → v${info.version}${info.prerelease ? ` · ${text('prerelease')}` : ''}` : '';
+    find('.acta-updater-message').textContent = message;
+    // 说明在下载期间也留着看；只在换版本时重绘，保住滚动位置。
+    const notes = find('.release-notes');
+    if (info && notes.dataset.version !== info.version) {
+      notes.dataset.version = info.version;
+      notes.innerHTML = releaseNotesHTML(info.notes) || `<p>${text('notesEmpty')}</p>`;
+      find('.acta-updater-notes').scrollTop = 0;
+    }
+    find('.acta-updater-progress').hidden = mode !== 'download';
+    find('.acta-updater-percent').textContent = extra.percentText || '';
+    if (mode === 'download') find('.acta-updater-bar').style.width = `${extra.percent || 0}%`;
 
     // 读秒期间副按钮是「取消自动安装」，倒计时停了才回到「稍后」。
-    secondary.textContent = text(mode === 'ready' && extra.countdownLeft > 0 ? 'cancelAuto' : (mode === 'ask' || mode === 'ready' ? 'later' : 'close'));
-    secondary.hidden = mode === 'download';
-    primary.textContent = mode === 'ask' ? text('update') : mode === 'ready' ? text('restartNow') : text('close');
-    primary.hidden = mode === 'download';
-    primary.disabled = mode === 'restarting';
-    card.classList.toggle('is-error', mode === 'error');
+    secondary.textContent = text(counting ? 'cancelAuto' : mode === 'error' ? 'close' : 'later');
+    primary.textContent = text(mode === 'ready' ? 'restartNow' : mode === 'error' ? 'retry' : 'update');
+    secondary.hidden = primary.hidden = mode === 'download' || mode === 'restarting';
   };
-
-  const closeDialog = () => { dialog?.close(); };
 
   // —— 下载完成后的自动读秒安装 ——
   // 安装包就绪即开始读秒，归零自动重启进更新向导；「取消自动安装」随时
@@ -195,9 +175,12 @@
     }
     bridge.downloadAppUpdate({ url: resolveDownloadUrl(info.url), assetName: info.asset_name, expectedSize: Number(info.size) || 0 })
       .then(payloadPath => {
-        if (state !== 'download') return; // 用户已关闭对话框，不再自动读秒
+        if (state !== 'download') return;
         dialog.dataset.payloadPath = payloadPath;
-        beginCountdown(info);
+        if (dialog.open) { beginCountdown(info); return; }
+        // 下载期间把弹窗关掉了：重新打开问一句，不自动读秒重启。
+        render('ready', info);
+        dialog.showModal();
       })
       .catch(error => render('error', info, { detail: error?.message || String(error) }));
   };
@@ -215,15 +198,17 @@
       .catch(error => render('error', info, { detail: error?.message || String(error) }));
   };
 
-  const open = (info, options = {}) => {
+  const open = info => {
     if (!info?.version || !info?.url) return;
+    // 正在下载时再点一次检查更新：只把弹窗叫回来，不打断下载。
+    if (state === 'download') { if (!dialog.open) dialog.showModal(); return; }
     render('ask', info);
-    const primary = dialog.querySelector('button.primary');
-    const secondary = dialog.querySelector('button.secondary');
+    const primary = dialog.querySelector('.acta-updater-actions .primary');
+    const secondary = dialog.querySelector('.acta-updater-actions .secondary');
     primary.onclick = () => {
       if (state === 'ask') startDownload(info);
       else if (state === 'ready') restartToUpdate(info);
-      else if (state === 'error') { dialog.close(); if (!options.fromAbout) render('idle', null); }
+      else if (state === 'error') startDownload(info);
     };
     secondary.onclick = () => {
       if (state === 'ready' && countdownTimer) {
@@ -234,7 +219,8 @@
       }
       dialog.close();
     };
-    if (!dialog.open) dialog.showModal();
+    // 焦点落在「下载更新」上，而不是日志框。
+    if (!dialog.open) { dialog.showModal(); primary.focus({ preventScroll:true }); }
   };
 
   // 下载/重启中禁止 Esc 误关（稍后可在关于页重新发起，文件会复用）；
@@ -243,16 +229,13 @@
   document.addEventListener('cancel', event => {
     if (event.target === dialog && (state === 'download' || state === 'restarting')) event.preventDefault();
   }, true);
-  dialog?.addEventListener('close', () => {
-    stopCountdown();
-    if (state !== 'download' && state !== 'restarting') state = 'idle';
-  });
   // 直接安装指定版本：关于页的「版本列表」选好版本后调用。跳过「是否下载」
   // 那一问（选择版本本身就是确认），其余流程与自动更新完全一致——同一个
   // 下载、读秒与更新向导，升降级走的是同一条路。
   const install = info => {
     if (!info?.version || !info?.url) return;
-    open(info, { fromAbout: true });
+    if (state === 'download') { open(info); return; }
+    open(info);
     startDownload(info);
   };
 

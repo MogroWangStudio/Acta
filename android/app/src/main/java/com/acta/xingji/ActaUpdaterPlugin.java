@@ -46,7 +46,7 @@ public class ActaUpdaterPlugin extends Plugin {
     private static final int CONNECT_TIMEOUT_MS = 10000;
     private static final int READ_TIMEOUT_MS = 30000;
     private static final long PROGRESS_STEP_BYTES = 262144L;
-    private static final int NOTES_MAX_CHARS = 600;
+    private static final int NOTES_MAX_CHARS = 20000; // 正常一版几千字，这里只防异常超大的正文
 
     private String currentVersionName() {
         try {

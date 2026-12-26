@@ -253,14 +253,16 @@ async fn lan_sync_backup_local(
     lan_sync::lan_sync_backup_local(app, bundle, profile_name).await
 }
 
-// 行记数据 → 立即备份：写一份不进 LAN 轮换清理的手动备份。
+// 行记数据 → 立即备份：写一份不参与轮换清理的手动备份；kind 为 daily /
+// sync 时是自动备份，各自轮换。
 #[tauri::command]
 async fn create_data_backup(
     app: AppHandle,
     bundle: Value,
     profile_name: String,
+    kind: Option<String>,
 ) -> Result<lan_sync::LanBackupResult, String> {
-    lan_sync::create_data_backup(app, bundle, profile_name).await
+    lan_sync::create_data_backup(app, bundle, profile_name, kind).await
 }
 
 #[derive(Serialize)]
@@ -292,7 +294,7 @@ async fn list_data_backups(app: AppHandle) -> Result<Vec<DataBackupEntry>, Strin
         let backups_root = resolve_backups_root(&app)?;
         let mut entries = Vec::new();
         let mut seen = HashSet::new();
-        let roots = [backups_root.join("lan-sync"), backups_root.clone()];
+        let roots = [backups_root.join("lan-sync"), backups_root.join("auto"), backups_root.clone()];
         for root in roots {
             let Ok(read) = fs::read_dir(&root) else { continue };
             for entry in read.flatten() {
@@ -301,9 +303,9 @@ async fn list_data_backups(app: AppHandle) -> Result<Vec<DataBackupEntry>, Strin
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().into_owned();
-                // 备份目录名：lan-<时间戳>-<档案名> 或 <时间戳>-<档案名>。
+                // 备份目录名：[lan-|daily-|sync-]<时间戳>-<档案名>。
                 // 其他文件夹（用户自己的东西）不当作备份列出。
-                if !(name.starts_with("lan-") || name.split('-').next().is_some_and(|head| head.len() == 8 && head.chars().all(|character| character.is_ascii_digit()))) {
+                if !(["lan-", "daily-", "sync-"].iter().any(|prefix| name.starts_with(prefix)) || name.split('-').next().is_some_and(|head| head.len() == 8 && head.chars().all(|character| character.is_ascii_digit()))) {
                     continue;
                 }
                 let mut notes = 0;
@@ -458,9 +460,78 @@ fn read_json(path: &Path) -> io::Result<Value> {
     serde_json::from_str(&raw).map_err(|error| io_invalid(error.to_string()))
 }
 
-fn write_json(path: &Path, value: &Value) -> Result<(), String> {
+// —— 防断电写入 ——
+// 直接 fs::write 会先把旧文件清空，中途断电 / 崩溃就只剩半截。这里先把
+// 完整内容写进同目录的临时文件，再改名替换：任何时刻读到的都是完整的旧
+// 内容或完整的新内容。内容没变就不写（一次保存通常只有一两条真的变了），
+// 这也让逐文件落盘确认的开销可以忽略。
+const TEMP_FILE_PREFIX: &str = ".acta-";
+const TEMP_FILE_SUFFIX: &str = ".tmp";
+
+fn temp_file_tag() -> String {
+    format!(".{}-", std::process::id())
+}
+
+fn write_file_atomic(path: &Path, content: &[u8], durable: bool) -> io::Result<()> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if fs::read(path).is_ok_and(|existing| existing == content) {
+        return Ok(());
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io_invalid("文件名无效"))?;
+    let temp = path.with_file_name(format!(
+        "{TEMP_FILE_PREFIX}{name}{}{}{TEMP_FILE_SUFFIX}",
+        temp_file_tag(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut file = fs::File::create(&temp)?;
+        io::Write::write_all(&mut file, content)?;
+        if durable {
+            file.sync_all()?;
+        }
+        drop(file);
+        replace_file(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+// Windows 上杀毒软件 / 索引器会短暂占住刚写过的文件，改名稍后重试即可。
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    let mut attempts = 0;
+    loop {
+        match fs::rename(from, to) {
+            Err(error)
+                if cfg!(windows) && error.kind() == ErrorKind::PermissionDenied && attempts < 8 =>
+            {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(60 * attempts));
+            }
+            other => return other,
+        }
+    }
+}
+
+// 上一次进程中断时可能留下的临时文件；本进程正在写的（带自己的进程号）不动。
+fn sweep_temp_files(directory: &Path) {
+    let Ok(entries) = fs::read_dir(directory) else { return };
+    let own = temp_file_tag();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(TEMP_FILE_PREFIX) && name.ends_with(TEMP_FILE_SUFFIX) && !name.contains(&own) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn write_json(path: &Path, value: &Value, durable: bool) -> Result<(), String> {
     let content = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
-    fs::write(path, content).map_err(|error| error.to_string())
+    write_file_atomic(path, content.as_bytes(), durable).map_err(|error| error.to_string())
 }
 
 fn safe_data_item_file_name(value: &str, allowed_extensions: &[&str]) -> Result<String, String> {
@@ -515,19 +586,38 @@ fn safe_board_file_name(value: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
-fn write_data_file(path: &Path, value: &Value) -> Result<(), String> {
+fn write_data_file(path: &Path, value: &Value, durable: bool) -> Result<(), String> {
     if let Some(content) = value.as_str() {
-        fs::write(path, content).map_err(|error| error.to_string())
+        write_file_atomic(path, content.as_bytes(), durable).map_err(|error| error.to_string())
     } else {
-        write_json(path, value)
+        write_json(path, value, durable)
     }
+}
+
+// 上一份清单里登记过的文件名。清理旧文件只针对它们：清单没登记过的文件
+// （读取时跳过的坏文件、网盘客户端晚到的文件）一律留在原处。
+fn listed_item_files(folder: &Path) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let Ok(manifest) = read_json(&folder.join(DATA_MANIFEST_FILE)) else { return names };
+    for collection in ["notes", "todos", "boardFiles"] {
+        for entry in manifest.get(collection).and_then(Value::as_array).into_iter().flatten() {
+            for key in ["config", "markdown", "file"] {
+                if let Some(name) = entry.get(key).and_then(Value::as_str) {
+                    names.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    names
 }
 
 fn remove_stale_item_files(
     directory: &Path,
     is_recognized: &dyn Fn(&str) -> bool,
     expected_files: &HashSet<String>,
+    removable: &HashSet<String>,
 ) -> Result<(), String> {
+    sweep_temp_files(directory);
     for entry in fs::read_dir(directory).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
         if !entry
@@ -538,7 +628,7 @@ fn remove_stale_item_files(
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if is_recognized(&name) && !expected_files.contains(&name) {
+        if is_recognized(&name) && !expected_files.contains(&name) && removable.contains(&name) {
             fs::remove_file(entry.path()).map_err(|error| error.to_string())?;
         }
     }
@@ -585,6 +675,13 @@ fn write_portable_data_folder(folder: &Path, bundle: &Value) -> Result<(), Strin
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    // 已有档案逐文件确认落盘；全新文件夹（新建档案、备份）只在最后确认清单。
+    let durable = folder.join(DATA_MANIFEST_FILE).is_file();
+    let mut removable = listed_item_files(folder);
+    // 读取时跳过的坏文件：即使旧清单登记过也不删，留给用户找回。
+    for name in bundle.get("skippedFiles").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        removable.remove(name);
+    }
     let notes_path = folder.join(NOTES_DIRECTORY);
     let todos_path = folder.join(TODOS_DIRECTORY);
     fs::create_dir_all(&notes_path).map_err(|error| error.to_string())?;
@@ -593,17 +690,17 @@ fn write_portable_data_folder(folder: &Path, bundle: &Value) -> Result<(), Strin
     let mut note_files = HashSet::new();
     for (name, document) in &notes {
         let name = safe_data_item_file_name(name, &["json", "md"])?;
-        write_data_file(&notes_path.join(&name), document)?;
+        write_data_file(&notes_path.join(&name), document, durable)?;
         note_files.insert(name);
     }
     let mut todo_files = HashSet::new();
     for (name, document) in &todos {
         let name = safe_data_item_file_name(name, &["json"])?;
-        write_json(&todos_path.join(&name), document)?;
+        write_json(&todos_path.join(&name), document, durable)?;
         todo_files.insert(name);
     }
 
-    write_json(&folder.join(CLASSIFICATIONS_FILE), classifications)?;
+    write_json(&folder.join(CLASSIFICATIONS_FILE), classifications, durable)?;
     // 计划板：v5 档案按 board-<id>.json 逐板写入 boards/ 目录；v3/v4 档案
     // 仍是单一 boards.json，原样落盘（读取端随后升格）。清单最后写，
     // 读的一方不会看到「清单已升格、板还没写」。
@@ -613,33 +710,37 @@ fn write_portable_data_folder(folder: &Path, bundle: &Value) -> Result<(), Strin
         let mut expected_boards = HashSet::new();
         for (name, document) in board_files {
             let name = safe_board_file_name(name)?;
-            write_json(&boards_path.join(&name), document)?;
+            write_json(&boards_path.join(&name), document, durable)?;
             expected_boards.insert(name);
         }
         remove_stale_item_files(
             &boards_path,
             &|name| safe_board_file_name(name).is_ok(),
             &expected_boards,
+            &removable,
         )?;
     }
     if let Some(boards) = files.get(BOARDS_FILE) {
-        write_json(&folder.join(BOARDS_FILE), boards)?;
+        write_json(&folder.join(BOARDS_FILE), boards, durable)?;
     }
     // 历史记录（可选）：bundle 带了才写，缺失不建空文件。
     if let Some(history) = files.get(HISTORY_FILE) {
-        write_json(&folder.join(HISTORY_FILE), history)?;
+        write_json(&folder.join(HISTORY_FILE), history, durable)?;
     }
     // The manifest is written last so readers never observe a partially written bundle.
-    write_json(&folder.join(DATA_MANIFEST_FILE), manifest)?;
+    write_json(&folder.join(DATA_MANIFEST_FILE), manifest, true)?;
+    sweep_temp_files(folder);
     remove_stale_item_files(
         &notes_path,
         &|name| safe_data_item_file_name(name, &["json", "md"]).is_ok(),
         &note_files,
+        &removable,
     )?;
     remove_stale_item_files(
         &todos_path,
         &|name| safe_data_item_file_name(name, &["json"]).is_ok(),
         &todo_files,
+        &removable,
     )?;
     // v5 档案的计划板已迁入 boards/ 目录：清掉旧位置的 boards.json，
     // 避免同一档案里出现两份计划板数据。
@@ -658,14 +759,68 @@ fn write_portable_data_folder(folder: &Path, bundle: &Value) -> Result<(), Strin
     Ok(())
 }
 
-fn read_json_item(folder: &Path, directory: &str, file: &str) -> io::Result<(String, Value)> {
-    let name = safe_data_item_file_name(file, &["json"]).map_err(io_invalid)?;
-    let value = read_json(&folder.join(directory).join(&name))?;
-    Ok((name, value))
+// 单个文件读不出来（内容残缺或缺失）时登记文件名并跳过，不让一条坏笔记
+// 拖垮整份档案。其他错误（没有权限、磁盘掉线、网盘文件还没下载）照旧整体
+// 报错——那时文件多半是好的，不能当成坏文件处理。
+fn tolerate<T>(result: io::Result<T>, name: &str, damaged: &mut Vec<String>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if matches!(error.kind(), ErrorKind::InvalidData | ErrorKind::NotFound) => {
+            damaged.push(name.to_owned());
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+// 清单本身损坏：按文件夹里实际存在的文件重建一份，顺序信息会丢，内容不丢。
+fn rebuild_manifest(folder: &Path) -> Value {
+    let list = |directory: &str| -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(folder.join(directory))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let mut stems: Vec<String> = list(NOTES_DIRECTORY)
+        .into_iter()
+        .filter(|name| safe_data_item_file_name(name, &["json", "md"]).is_ok())
+        .filter_map(|name| name.rsplit_once('.').map(|(stem, _)| stem.to_owned()))
+        .collect();
+    stems.dedup();
+    let notes: Vec<Value> = stems
+        .iter()
+        .map(|stem| json!({"config": format!("{stem}.json"), "markdown": format!("{stem}.md")}))
+        .collect();
+    let todos: Vec<Value> = list(TODOS_DIRECTORY)
+        .iter()
+        .filter(|name| safe_data_item_file_name(name, &["json"]).is_ok())
+        .map(|name| json!({"file": name}))
+        .collect();
+    let boards: Vec<Value> = list(BOARDS_DIRECTORY)
+        .iter()
+        .filter(|name| safe_board_file_name(name).is_ok())
+        .map(|name| json!({"file": name}))
+        .collect();
+    json!({
+        "format": "acta-data-folder", "version": DATA_FOLDER_VERSION, "libraryVersion": 1,
+        "classifications": CLASSIFICATIONS_FILE, "boards": BOARDS_DIRECTORY, "history": HISTORY_FILE,
+        "boardFiles": boards, "notes": notes, "todos": todos
+    })
 }
 
 fn read_portable_data_folder(folder: &Path) -> io::Result<Value> {
-    let manifest = read_json(&folder.join(DATA_MANIFEST_FILE))?;
+    let mut damaged: Vec<String> = Vec::new();
+    let manifest = match read_json(&folder.join(DATA_MANIFEST_FILE)) {
+        Err(error) if error.kind() == ErrorKind::InvalidData => {
+            damaged.push(DATA_MANIFEST_FILE.into());
+            rebuild_manifest(folder)
+        }
+        other => other?,
+    };
     if manifest.get("format").and_then(Value::as_str) != Some("acta-data-folder") {
         return Err(io_invalid("这不是有效的 Acta 完整数据档案"));
     }
@@ -680,55 +835,53 @@ fn read_portable_data_folder(folder: &Path) -> io::Result<Value> {
     {
         return Err(io_invalid("数据档案包含无效的归类文件路径"));
     }
-    let classifications = read_json(&folder.join(classifications_path))?;
+    let classifications = tolerate(
+        read_json(&folder.join(classifications_path)),
+        CLASSIFICATIONS_FILE,
+        &mut damaged,
+    )?
+    .unwrap_or_else(|| json!({"format": "acta-classifications", "version": 1, "folders": []}));
 
+    let entries = |name: &str| -> Vec<Value> {
+        manifest.get(name).and_then(Value::as_array).cloned().unwrap_or_default()
+    };
     let mut notes = Map::new();
-    let note_entries = manifest
-        .get("notes")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    for entry in note_entries {
+    let notes_path = folder.join(NOTES_DIRECTORY);
+    for entry in entries("notes") {
         if let (Some(config), Some(markdown)) = (
             entry.get("config").and_then(Value::as_str),
             entry.get("markdown").and_then(Value::as_str),
         ) {
             let config_name = safe_data_item_file_name(config, &["json"]).map_err(io_invalid)?;
-            let markdown_name =
-                safe_data_item_file_name(markdown, &["md"]).map_err(io_invalid)?;
-            notes.insert(
-                config_name.clone(),
-                read_json(&folder.join(NOTES_DIRECTORY).join(&config_name))?,
-            );
-            notes.insert(
-                markdown_name.clone(),
-                Value::String(fs::read_to_string(
-                    folder.join(NOTES_DIRECTORY).join(&markdown_name),
-                )?),
-            );
+            let markdown_name = safe_data_item_file_name(markdown, &["md"]).map_err(io_invalid)?;
+            if let Some(value) = tolerate(read_json(&notes_path.join(&config_name)), &config_name, &mut damaged)? {
+                notes.insert(config_name, value);
+            }
+            if let Some(value) = tolerate(fs::read_to_string(notes_path.join(&markdown_name)), &markdown_name, &mut damaged)? {
+                notes.insert(markdown_name, Value::String(value));
+            }
         } else {
             let file = entry
                 .get("file")
                 .and_then(Value::as_str)
                 .ok_or_else(|| io_invalid("数据档案包含无效的笔记文件"))?;
-            let (name, value) = read_json_item(folder, NOTES_DIRECTORY, file)?;
-            notes.insert(name, value);
+            let name = safe_data_item_file_name(file, &["json"]).map_err(io_invalid)?;
+            if let Some(value) = tolerate(read_json(&notes_path.join(&name)), &name, &mut damaged)? {
+                notes.insert(name, value);
+            }
         }
     }
 
     let mut todos = Map::new();
-    let todo_entries = manifest
-        .get("todos")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    for entry in todo_entries {
+    for entry in entries("todos") {
         let file = entry
             .get("file")
             .and_then(Value::as_str)
             .ok_or_else(|| io_invalid("数据档案包含无效的待办文件"))?;
-        let (name, value) = read_json_item(folder, TODOS_DIRECTORY, file)?;
-        todos.insert(name, value);
+        let name = safe_data_item_file_name(file, &["json"]).map_err(io_invalid)?;
+        if let Some(value) = tolerate(read_json(&folder.join(TODOS_DIRECTORY).join(&name)), &name, &mut damaged)? {
+            todos.insert(name, value);
+        }
     }
 
     // 计划板：v5 起按 manifest.boardFiles 清单从 boards/ 目录逐板读取；
@@ -738,18 +891,12 @@ fn read_portable_data_folder(folder: &Path) -> io::Result<Value> {
     let manifest_version = manifest.get("version").and_then(Value::as_u64).unwrap_or(2);
     if manifest_version >= 5 {
         let mut boards = Map::new();
-        let board_entries = manifest
-            .get("boardFiles")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        for entry in board_entries {
+        for entry in entries("boardFiles") {
             if let Some(file) = entry.get("file").and_then(Value::as_str) {
                 let name = safe_board_file_name(file).map_err(io_invalid)?;
-                boards.insert(
-                    name.clone(),
-                    read_json(&folder.join(BOARDS_DIRECTORY).join(&name))?,
-                );
+                if let Some(value) = tolerate(read_json(&folder.join(BOARDS_DIRECTORY).join(&name)), &name, &mut damaged)? {
+                    boards.insert(name, value);
+                }
             }
         }
         if !boards.is_empty() {
@@ -769,11 +916,26 @@ fn read_portable_data_folder(folder: &Path) -> io::Result<Value> {
     files.insert(CLASSIFICATIONS_FILE.into(), classifications);
     files.insert(NOTES_DIRECTORY.into(), Value::Object(notes));
     files.insert(TODOS_DIRECTORY.into(), Value::Object(todos));
-    Ok(json!({
+    let mut bundle = json!({
         "format": "acta-data-folder-bundle",
         "version": version,
         "files": files
-    }))
+    });
+    if !damaged.is_empty() {
+        // missing：清单登记了但文件不在（多半是网盘文件夹还没同步完），
+        // 前端据此只跳过、不重写，等文件到位后自动恢复。
+        let missing: Vec<&String> = damaged
+            .iter()
+            .filter(|name| {
+                ![NOTES_DIRECTORY, TODOS_DIRECTORY, BOARDS_DIRECTORY, ""]
+                    .iter()
+                    .any(|directory| folder.join(directory).join(name).exists())
+            })
+            .collect();
+        bundle["missing"] = json!(missing);
+        bundle["damaged"] = json!(damaged);
+    }
+    Ok(bundle)
 }
 
 fn require_folder(folder: String) -> Result<PathBuf, String> {
@@ -825,6 +987,7 @@ async fn upload_library(folder: String, library: Value) -> Result<SyncResult, St
                 "syncedAt": synced_at,
                 "library": library
             }),
+            true,
         )?;
         Ok(SyncResult {
             path: target.to_string_lossy().into_owned(),
@@ -2053,10 +2216,7 @@ fn save_app_data_settings(app: AppHandle, content: String) -> Result<(), String>
     };
     let value: Value = serde_json::from_str(&content).map_err(|error| format!("设置内容无效：{error}"))?;
     let path = dir.join(APP_DATA_SETTINGS_FILE);
-    let temp = dir.join(format!("{APP_DATA_SETTINGS_FILE}.tmp"));
-    fs::write(&temp, serde_json::to_vec_pretty(&value).map_err(|error| error.to_string())?)
-        .map_err(|error| error.to_string())?;
-    fs::rename(&temp, &path).map_err(|error| error.to_string())
+    write_json(&path, &value, false)
 }
 
 #[tauri::command]
@@ -2314,4 +2474,99 @@ pub fn run() {
             reveal_main_window(app_handle);
         }
     });
+}
+
+#[cfg(test)]
+mod data_folder_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("acta-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    fn bundle(notes: &[&str]) -> Value {
+        let mut files = Map::new();
+        let mut entries = Vec::new();
+        for id in notes {
+            files.insert(format!("item-{id}.json"), json!({"item": {"id": id, "type": "note"}}));
+            files.insert(format!("item-{id}.md"), json!(format!("body {id}")));
+            entries.push(json!({"id": id, "config": format!("item-{id}.json"), "markdown": format!("item-{id}.md")}));
+        }
+        json!({
+            "format": "acta-data-folder-bundle", "version": 5,
+            "files": {
+                "acta-manifest.json": {"format": "acta-data-folder", "version": 5, "classifications": "classifications.json",
+                    "boards": "boards", "boardFiles": [], "notes": entries, "todos": []},
+                "classifications.json": {"format": "acta-classifications", "version": 1, "folders": []},
+                "notes": files, "todos": {}, "boards": {}
+            }
+        })
+    }
+
+    #[test]
+    fn atomic_write_replaces_and_leaves_no_temp_files() {
+        let folder = scratch("atomic");
+        let path = folder.join("a.json");
+        write_file_atomic(&path, b"old", true).unwrap();
+        write_file_atomic(&path, b"new", true).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn failed_write_keeps_the_old_content() {
+        let folder = scratch("failed");
+        let target = folder.join("busy");
+        // 目标是非空文件夹：改名必然失败，临时文件要清掉，原内容不动。
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("keep"), "1").unwrap();
+        assert!(write_file_atomic(&target, b"new", true).is_err());
+        assert!(target.join("keep").is_file());
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn one_damaged_note_does_not_block_the_folder_and_is_never_deleted() {
+        let folder = scratch("damaged");
+        write_portable_data_folder(&folder, &bundle(&["aa", "bb"])).unwrap();
+        let broken = folder.join("notes/item-aa.json");
+        fs::write(&broken, "{\"item\": {").unwrap();
+        let loaded = read_portable_data_folder(&folder).unwrap();
+        assert_eq!(loaded["damaged"], json!(["item-aa.json"]));
+        assert!(loaded["files"]["notes"].get("item-bb.json").is_some());
+        assert_eq!(loaded["files"]["notes"]["item-aa.md"], "body aa");
+        let mut next = bundle(&["bb"]);
+        next["skippedFiles"] = json!(["item-aa.json"]);
+        write_portable_data_folder(&folder, &next).unwrap();
+        write_portable_data_folder(&folder, &bundle(&["bb"])).unwrap();
+        assert!(broken.is_file());
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn deleted_items_are_removed_and_stale_temp_files_are_swept() {
+        let folder = scratch("stale");
+        write_portable_data_folder(&folder, &bundle(&["aa", "bb"])).unwrap();
+        fs::write(folder.join("notes/.acta-item-bb.json.0-1.tmp"), "half").unwrap();
+        write_portable_data_folder(&folder, &bundle(&["bb"])).unwrap();
+        assert!(!folder.join("notes/item-aa.json").exists());
+        assert_eq!(fs::read_dir(folder.join("notes")).unwrap().count(), 2);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn damaged_manifest_is_rebuilt_from_the_files() {
+        let folder = scratch("manifest");
+        write_portable_data_folder(&folder, &bundle(&["aa", "bb"])).unwrap();
+        fs::write(folder.join(DATA_MANIFEST_FILE), "{").unwrap();
+        let loaded = read_portable_data_folder(&folder).unwrap();
+        assert_eq!(loaded["damaged"], json!([DATA_MANIFEST_FILE]));
+        assert_eq!(loaded["files"][DATA_MANIFEST_FILE]["notes"].as_array().unwrap().len(), 2);
+        fs::remove_dir_all(folder).unwrap();
+    }
 }
