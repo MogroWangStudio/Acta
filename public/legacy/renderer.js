@@ -10672,7 +10672,9 @@ function updateDialogMarkup() {
     return message;
   };
 
-  const versionLine = version => `v${String(byId('aboutVersion')?.textContent || '').trim()} → v${version}`;
+  // byId 只是 interface.js IIFE 内部的局部 const（未挂 window），这里必须直接用 DOM API，
+  // 否则查到新版本调 open() 时抛 ReferenceError: byId is not defined，被 checkForUpdates 的 catch 捕获显示为检查更新失败。
+  const versionLine = version => `v${String(document.getElementById('aboutVersion')?.textContent || '').trim()} → v${version}`;
 
   let dialog = null;
   let state = 'idle';
@@ -10694,7 +10696,6 @@ function updateDialogMarkup() {
   };
 
   const render = (mode, extra = {}) => {
-    state = mode;
     const card = ensureDialog();
     const find = selector => card.querySelector(selector);
     const secondary = find('.acta-updater-actions .secondary');
@@ -10746,6 +10747,8 @@ function updateDialogMarkup() {
       secondary.textContent = text('close');
       secondary.onclick = () => dialog.close();
     }
+    // state 在 DOM 全部更新成功后再提交：中途若抛错不会留下「state 已是 ask/download 但弹窗未开」的脏状态。
+    state = mode;
     if (typeof dialog.showModal === 'function' && !dialog.open) { dialog.showModal(); primary.focus({ preventScroll:true }); }
   };
 

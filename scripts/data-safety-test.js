@@ -66,7 +66,7 @@ function invoke(command, args = {}) {
     case 'list_data_backups': return [];
     case 'check_app_update': return world.update;
     case 'list_app_releases': return world.update ? [{ ...world.update, html_url:'https://github.com/x', published_at:'2026-12-26T00:00:00Z' }] : [];
-    case 'wizard_info': return { version:'4.4.0-beta.2', from:'4.4.0-beta.1', platform:'macos' };
+    case 'wizard_info': return { version:'4.4.0-beta.3', from:'4.4.0-beta.2', platform:'macos' };
     case 'wizard_stage': return 'wait|';
     default: return true;
   }
@@ -314,7 +314,7 @@ async function main() {
     assert.deepEqual(dialog.links, ['https://github.com/a']);
     assert.equal(dialog.raw, false);
     assert.equal(dialog.fits, true);
-    assert.match(dialog.version, /v4\.4\.0-beta\.2 → v9\.9\.0-beta\.1/);
+    assert.match(dialog.version, /v4\.4\.0-beta\.3 → v9\.9\.0-beta\.1/);
     await shot(page, 'update-light');
     await page.evaluate(() => document.querySelector('input[name="actaTheme"][value="mono-dark"]')?.click());
     await shot(page, 'update-dark');
@@ -347,6 +347,44 @@ async function main() {
       assert.equal(layout.active, ['install', 'admin', 'terminal'].includes(stage) ? 1 : 0);
       await shot(page, `wizard-${stage}`);
     }
+    await page.close();
+
+    // ===== 安卓应用内更新桥（回归：renderer.js 的弹窗渲染不得依赖 interface.js 内部局部 byId） =====
+    page = await newPage(() => {
+      window.Capacitor = {
+        Plugins: {
+          ActaUpdater: {
+            addListener() {},
+            checkUpdate: async ({ currentVersion } = {}) => currentVersion
+              ? { available:true, version:'9.9.0-beta.1', url:'https://github.com/x.zip', size:10485760, notes:'## v9.9.0-beta.1\n\n### 修复\n\n- 修复检查更新报错', htmlUrl:'https://github.com/x' }
+              : { available:false }
+          }
+        }
+      };
+    });
+    await page.goto(url, { waitUntil:'load' });
+    await ready(page);
+    await until(page, () => typeof window.actaMobileUpdater !== 'undefined' && document.querySelector('#aboutVersion')?.textContent.trim() === '4.4.0-beta.3', '安卓更新桥就绪');
+    await page.evaluate(() => { window.actaDesktop = undefined; }); // 让「检查更新」走 actaMobileUpdater 分支
+    await click(page, '#aboutCheckUpdate');
+    await until(page, () => document.querySelector('dialog.acta-updater-dialog[open]'), '安卓更新确认弹窗打开');
+    const androidDialog = await page.evaluate(() => {
+      const dlg = document.querySelector('dialog.acta-updater-dialog');
+      const status = document.getElementById('aboutUpdateStatus');
+      return {
+        mode: dlg.dataset.mode,
+        versionText: dlg.querySelector('.acta-updater-version').textContent,
+        statusClass: status.className,
+        statusText: status.textContent,
+        items: dlg.querySelectorAll('.release-notes li').length
+      };
+    });
+    assert.equal(androidDialog.mode, 'ask', JSON.stringify(androidDialog));
+    assert.match(androidDialog.versionText, /v4\.4\.0-beta\.3 → v9\.9\.0-beta\.1/);
+    assert.ok(androidDialog.statusClass.includes('ok') && !androidDialog.statusClass.includes('error'), JSON.stringify(androidDialog));
+    assert.ok(!/not defined/i.test(androidDialog.statusText), androidDialog.statusText);
+    assert.ok(androidDialog.items >= 1, JSON.stringify(androidDialog));
+    await shot(page, 'android-updater-ask');
     await page.close();
     assert.deepEqual(errors, []);
     console.log('Acta data safety test passed: cloud sync decisions, pre-overwrite backups, save failure banner, damaged files, unavailable profiles, daily backups, release notes, and update wizard.');
