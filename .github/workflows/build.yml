@@ -22,6 +22,13 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: Use the official crates.io registry
+        # 仓库里的 .cargo/config.toml 指向国内镜像，只为本地开发提速；构建机在
+        # 境外，连镜像会超时（504），这里去掉它、直接用官方源。
+        shell: bash
+        run: |
+          rm -f .cargo/config.toml
+          echo "CARGO_NET_RETRY=5" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -62,6 +69,13 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: Use the official crates.io registry
+        # 仓库里的 .cargo/config.toml 指向国内镜像，只为本地开发提速；构建机在
+        # 境外，连镜像会超时（504），这里去掉它、直接用官方源。
+        shell: bash
+        run: |
+          rm -f .cargo/config.toml
+          echo "CARGO_NET_RETRY=5" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin

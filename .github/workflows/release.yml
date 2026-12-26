@@ -114,6 +114,13 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: Use the official crates.io registry
+        # 仓库里的 .cargo/config.toml 指向国内镜像，只为本地开发提速；构建机在
+        # 境外，连镜像会超时（504），这里去掉它、直接用官方源。
+        shell: bash
+        run: |
+          rm -f .cargo/config.toml
+          echo "CARGO_NET_RETRY=5" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -154,6 +161,13 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: Use the official crates.io registry
+        # 仓库里的 .cargo/config.toml 指向国内镜像，只为本地开发提速；构建机在
+        # 境外，连镜像会超时（504），这里去掉它、直接用官方源。
+        shell: bash
+        run: |
+          rm -f .cargo/config.toml
+          echo "CARGO_NET_RETRY=5" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
@@ -172,7 +186,7 @@ jobs:
           for attempt in 1 2; do
             if npm run macos:build:app 2>&1 | tee build.log; then exit 0; fi
             level=warning; [ "$attempt" = 2 ] && level=error
-            detail=$(tail -n 40 build.log | sed $'s/\x1b\\[[0-9;]*m//g' | tail -c 3500 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            detail=$(tail -n 40 build.log | tr -d '\r' | sed $'s/\x1b\\[[0-9;]*m//g' | tail -c 3500 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
             echo "::${level} title=macOS build attempt ${attempt} failed::${detail}"
           done
           exit 1
