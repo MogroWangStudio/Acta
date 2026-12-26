@@ -1,6 +1,6 @@
 {
   "name": "acta",
-  "version": "4.4.0-beta.1",
+  "version": "4.4.0-beta.2",
   "description": "Acta 行记 — notes and tasks, in one calm workspace.",
   "scripts": {
     "dev": "vite",

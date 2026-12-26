@@ -86,7 +86,7 @@ docs/                      `npm run build:pages` 的产物（GitHub Pages），�
 
 ## 5. 设计约定
 
-- 颜色、字号一律用变量：`--ink/--paper/--panel/--white/--sage/--muted/--faint/--line`，字号写成 `calc(Npx * var(--acta-font-scale))`（界面字号设置会整体缩放，硬编码 px 会破坏这一点；冒烟测试会扫描未走缩放的字号声明）。
+- 颜色、字号一律用变量：`--ink/--paper/--panel/--white/--sage/--muted/--faint/--line`，字号写成 `calc(Npx * var(--acta-font-scale))`（界面字号设置会整体缩放，硬编码 px 会破坏这一点；冒烟测试会扫描未走缩放的字号声明）。**不要写 `font:` 简写承载字号**（一律拆成 `font-weight` / `font-size` / `line-height` / `font-family` longhand）：`font` 简写里嵌 `var()` 在 WebKit 会整条失效，`font: ... inherit` 更在 computed-value 阶段非法（IACVT），两者都会把字号/字重退成继承值导致既不统一也不随字号滑杆缩放；也不要用 `.settings-window button` 这类高特异性 blanket 规则覆盖组件自身字号（会让 `<button class="settings-button">` 与 `<a class="settings-button">` 字号分叉）。
 - 圆角 8–12px，控件高度 28–38px；悬停只改底色 / 颜色，按下 `scale(.94–.98)` 反馈，不做位移或投影抬升（`kill-ai-slop` 口径）；动效尊重 `prefers-reduced-motion`。
 - 三语文案：`renderer.js` 的 `dictionaries` + `interface.js` 里的 `Object.assign(dictionaries.zh, …)`；关于页更新板块另有一份 `updateMessages`（zh / en / zh-Hant）。新增文案三处都要给。
 - 弹窗一律 `<dialog class="relation-dialog">` + `.relation-dialog-head` / `-body`；网格布局用 `grid-template-areas` 而不是改 DOM 层级（`.workspace` 的三列被日历 / 计划板 / 总结的 `!important` 规则依赖）。

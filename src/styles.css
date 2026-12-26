@@ -71,7 +71,7 @@ body {
   user-select: none;
 }
 
-button, input, textarea { font: inherit; }
+button, input, textarea, select { font: inherit; }
 
 /* 输入框选中动画：焦点进入时光环从零展开、边框平滑过渡（个性化可关）。
    动画只覆盖进场一瞬，稳态焦点样式仍由各组件自己的 :focus 规则定义。 */
@@ -300,7 +300,7 @@ body.tab-side .workspace {
 .new-button:active { transform: scale(.975); transition-duration: .08s; }
 .new-button svg { width: 16px; }
 .new-button span { font-weight: 600; }
-.new-button kbd { margin-left: auto; font: calc(10px * var(--acta-font-scale))/1 system-ui; padding: 4px 6px; color: color-mix(in srgb, currentColor 62%, transparent); background: color-mix(in srgb, currentColor 12%, transparent); border-radius: 5px; }
+.new-button kbd { margin-left: auto; font-weight: normal; font-size: calc(10px * var(--acta-font-scale)); line-height: 1; font-family: system-ui;; padding: 4px 6px; color: color-mix(in srgb, currentColor 62%, transparent); background: color-mix(in srgb, currentColor 12%, transparent); border-radius: 5px; }
 
 .create-menu {
   position: absolute; z-index: 50; top: 69px; left: 14px; right: 14px;
@@ -316,7 +316,7 @@ body.tab-side .workspace {
 .create-menu b { font-size: calc(12px * var(--acta-font-scale)); }
 .create-menu small { font-size: calc(10px * var(--acta-font-scale)); color: var(--muted); }
 /* 菜单项快捷键标注：与右键菜单的 kbd 同一语言（小号、弱化、靠右）。 */
-.create-menu .menu-shortcut { justify-self: end; font: 600 calc(9px * var(--acta-font-scale))/1 system-ui; color: var(--faint); white-space: nowrap; }
+.create-menu .menu-shortcut { justify-self: end; font-weight: 600; font-size: calc(9px * var(--acta-font-scale)); line-height: 1; font-family: system-ui;; color: var(--faint); white-space: nowrap; }
 /* 触屏设备没有物理键盘（新建走放射菜单）：快捷键标注只留给指针精细
    的桌面端——窄桌面窗口即使 ≤800px 也保留标注。 */
 @media (pointer: coarse) {
@@ -465,15 +465,15 @@ body.acta-reduce-motion .mobile-titlebar-action[data-nav-action="lan"]::before {
 /* 移除大标题上方的小标题后收紧头部（83→66px），标题上移填补空缺，
    列表与编辑器的起点相应上移。 */
 .item-header { height: 66px; padding: 15px 18px 10px 21px; display: flex; justify-content: space-between; align-items: flex-end; position: relative; }
-.item-header h1 { margin: 0; font: 600 calc(23px * var(--acta-font-scale))/1.15 var(--acta-font-display); letter-spacing: -.03em; }
+.item-header h1 { margin: 0; font-weight: 600; font-size: calc(23px * var(--acta-font-scale)); line-height: 1.15; font-family: var(--acta-font-display);; letter-spacing: -.03em; }
 .item-title-row { display: flex; align-items: center; gap: 4px; min-width: 0; }
 /* 归类页标题标记：归类自定义 emoji（没设 emoji 时退回简称），全不透明，
    背后的光是贴着圆角实心的径向渐变——不外泛、不加描边、不做动效，
    只作为"这一页属于哪个归类"的底纹，不与标题抢层级。 */
 .view-folder-mark { display: none; flex: 0 0 auto; width: 26px; height: 26px; margin-right: 6px; border-radius: 9px; place-items: center; overflow: hidden; background: radial-gradient(120% 120% at 50% 42%, color-mix(in srgb, var(--folder-mark-color, var(--sage)) 30%, transparent), color-mix(in srgb, var(--folder-mark-color, var(--sage)) 11%, transparent) 58%, transparent 100%); }
 body.folder-view .view-folder-mark { display: grid; }
-.view-folder-mark-glyph { color: var(--folder-mark-color, var(--ink)); font: 400 calc(15px * var(--acta-font-scale))/1 "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif; }
-.view-folder-mark-glyph:not(.is-emoji) { font: 800 calc(10px * var(--acta-font-scale))/1 var(--acta-font-display); letter-spacing: -.02em; text-transform: uppercase; }
+.view-folder-mark-glyph { color: var(--folder-mark-color, var(--ink)); font-weight: 400; font-size: calc(15px * var(--acta-font-scale)); line-height: 1; font-family: "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif;; }
+.view-folder-mark-glyph:not(.is-emoji) { font-weight: 800; font-size: calc(10px * var(--acta-font-scale)); line-height: 1; font-family: var(--acta-font-display);; letter-spacing: -.02em; text-transform: uppercase; }
 /* 归类页页头的主题色打光：光从标题后方的上缘漫下来一层柔光（颜色随归类
    主题色 --folder-mark-color），让整页带着"当前归类"的底色倾向。
    极低混合比 + pointer-events:none，只作氛围不遮内容；仅 folder-view 出现。 */
@@ -492,7 +492,7 @@ body.folder-view .item-header::before {
 .search-box svg { width: 15px; color: var(--faint); }
 .search-box input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--ink); font-size: calc(11px * var(--acta-font-scale)); }
 .search-box input::placeholder { color: var(--faint); }
-.search-box kbd { font: calc(9px * var(--acta-font-scale))/1 system-ui; padding: 4px 5px; border-radius: 5px; background: var(--sidebar); color: var(--faint); }
+.search-box kbd { font-weight: normal; font-size: calc(9px * var(--acta-font-scale)); line-height: 1; font-family: system-ui;; padding: 4px 5px; border-radius: 5px; background: var(--sidebar); color: var(--faint); }
 /* 行内筛选区只承载内容类型分段（全部 / 待办 / 笔记）一个控件：
    排序、优先级、截止时间、归类、关联、更新时间与「显示已完成」都在
    标题行的筛选面板里。行按内容宽度左对齐，不再铺满列表窗格——
@@ -594,7 +594,7 @@ body.folder-view .item-header::before {
 .completed-card h3, .completed-card p { text-decoration: line-through; opacity: .56; }
 .empty-list { height: 100%; min-height: 260px; display: grid; place-items: center; text-align: center; color: var(--muted); }
 .empty-list span { width: 45px; height: 45px; display: grid; place-items: center; margin: 0 auto 11px; border-radius: 14px; color: var(--sage); background: var(--sage-2); }
-.empty-list h3 { margin: 0 0 5px; color: var(--ink); font: 600 calc(16px * var(--acta-font-scale)) var(--acta-font-display); }
+.empty-list h3 { margin: 0 0 5px; color: var(--ink); font-weight: 600; font-size: calc(16px * var(--acta-font-scale)); line-height: normal; font-family: var(--acta-font-display);; }
 .empty-list p { margin: 0; font-size: calc(10px * var(--acta-font-scale)); }
 .list-footer { height: 35px; padding: 0 18px; border-top: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; color: var(--faint); font-size: calc(8px * var(--acta-font-scale)); letter-spacing: .04em; }
 
@@ -642,7 +642,7 @@ body.folder-view .item-header::before {
 .editor-actions button { width: 30px; height: 30px; border: 0; background: transparent; color: var(--muted); border-radius: 8px; display: grid; place-items: center; cursor: pointer; transition: background .15s ease, color .15s ease, transform .18s var(--ease-out); }
 .editor-actions button:hover { background: var(--panel); color: var(--ink); transform: scale(1.08); }
 .editor-actions svg { width: 15px; }
-.editor-title { width: 100%; min-height: 1.2em; margin: 26px 0 13px; padding: 0; border: 0; outline: 0; resize: none; overflow: hidden; color: var(--ink); background: transparent; font: 600 calc(36px * var(--acta-font-scale))/1.2 var(--acta-font-display); letter-spacing: -.035em; user-select: text; }
+.editor-title { width: 100%; min-height: 1.2em; margin: 26px 0 13px; padding: 0; border: 0; outline: 0; resize: none; overflow: hidden; color: var(--ink); background: transparent; font-weight: 600; font-size: calc(36px * var(--acta-font-scale)); line-height: 1.2; font-family: var(--acta-font-display);; letter-spacing: -.035em; user-select: text; }
 .editor-title::placeholder { color: #c3c2bb; }
 .editor-subline { display: flex; align-items: center; gap: 12px; color: var(--faint); font-size: calc(9px * var(--acta-font-scale)); }
 .editor-subline span { display: flex; align-items: center; gap: 5px; }
@@ -787,14 +787,14 @@ body.acta-steady .task-row.is-new, .task-row.is-new { animation: taskRowNew .6s 
 .add-task:hover span { transform: rotate(90deg) scale(1.08); background: #cddbc9; }
 .add-task svg { width: 12px; }
 .note-block { margin-top: 28px; padding: 17px 18px; border: 1px solid var(--line); border-radius: 12px; background: rgba(255,255,255,.45); }
-.todo-notes { min-height: 58px; margin-top: 10px; padding: 9px 11px; border: 1px solid transparent; border-radius: 10px; outline: 0; color: var(--muted); font: calc(11px * var(--acta-font-scale))/1.7 var(--acta-font-display); user-select: text; white-space: pre-wrap; word-break: break-word; }
+.todo-notes { min-height: 58px; margin-top: 10px; padding: 9px 11px; border: 1px solid transparent; border-radius: 10px; outline: 0; color: var(--muted); font-weight: normal; font-size: calc(11px * var(--acta-font-scale)); line-height: 1.7; font-family: var(--acta-font-display);; user-select: text; white-space: pre-wrap; word-break: break-word; }
 .todo-notes:focus { border-color: color-mix(in srgb, var(--sage) 38%, var(--line)); background: color-mix(in srgb, var(--sage) 6%, transparent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--sage) 13%, transparent); border-radius: 14px; color: var(--ink); }
 .todo-notes:empty::before { content: attr(data-placeholder); color: var(--faint); }
 
 .note-toolbar { position: sticky; top: auto; bottom: 8px; z-index: 5; width: 100%; max-width: 100%; margin: 10px 0 0; padding: 7px; border: 1px solid var(--line); border-radius: 11px; background: rgba(251,250,246,.9); backdrop-filter: blur(14px); display: flex; flex-wrap: wrap; align-items: center; gap: 3px; overflow: visible; box-shadow: 0 2px 8px rgba(52,50,44,.05); }
 .note-toolbar button { min-width: 31px; height: 31px; flex: 0 0 auto; padding: 0 7px; border: 0; border-radius: 7px; background: transparent; display: inline-flex; align-items: center; justify-content: center; gap: 6px; color: var(--muted); cursor: pointer; transition: background .15s ease, color .15s ease, transform .18s var(--ease-out); }
 .note-toolbar button:hover { background: var(--sidebar); color: var(--ink); transform: scale(1.05); }
-.note-toolbar button.text-tool { font: 600 calc(10px * var(--acta-font-scale)) var(--acta-font-display); }
+.note-toolbar button.text-tool { font-weight: 600; font-size: calc(10px * var(--acta-font-scale)); line-height: normal; font-family: var(--acta-font-display);; }
 .note-toolbar svg { width: 15px; height: 15px; }
 .note-tool-label { display: none; white-space: nowrap; font-size: calc(8px * var(--acta-font-scale)); font-weight: 650; }
 html[data-note-toolbar-labels="show"] .note-tool-label { display: inline; }
@@ -814,7 +814,7 @@ html[data-note-toolbar-position="top"] .note-editor .note-toolbar { top: 8px; bo
 .empty-editor { min-height: 100%; display: grid; place-items: center; text-align: center; }
 .empty-editor span { width: 62px; height: 62px; margin: 0 auto 16px; border-radius: 19px; display: grid; place-items: center; color: var(--sage); background: var(--sage-2); }
 .empty-editor span svg { width: 27px; height: 27px; }
-.empty-editor h2 { margin: 0 0 7px; font: 600 calc(22px * var(--acta-font-scale)) var(--acta-font-display); }
+.empty-editor h2 { margin: 0 0 7px; font-weight: 600; font-size: calc(22px * var(--acta-font-scale)); line-height: normal; font-family: var(--acta-font-display);; }
 .empty-editor p { margin: 0; color: var(--muted); font-size: calc(11px * var(--acta-font-scale)); }
 
 .toast { position: fixed; z-index: 120; left: 50%; bottom: calc(27px + env(safe-area-inset-bottom)); min-width: 210px; max-width: 380px; min-height: 46px; padding: 7px 14px 7px 8px; border-radius: 13px; background: rgba(37,42,36,.95); color: white; display: flex; align-items: center; gap: 9px; box-shadow: 0 4px 10px -2px rgba(31,35,29,.18), 0 14px 32px -10px rgba(31,35,29,.2); opacity: 0; transform: translate(-50%, 14px); pointer-events: none; transition: opacity .2s ease, transform .34s var(--ease-out); }

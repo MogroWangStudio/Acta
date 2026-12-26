@@ -66,7 +66,7 @@ function invoke(command, args = {}) {
     case 'list_data_backups': return [];
     case 'check_app_update': return world.update;
     case 'list_app_releases': return world.update ? [{ ...world.update, html_url:'https://github.com/x', published_at:'2026-12-26T00:00:00Z' }] : [];
-    case 'wizard_info': return { version:'4.4.0-beta.1', from:'4.3.0', platform:'macos' };
+    case 'wizard_info': return { version:'4.4.0-beta.2', from:'4.4.0-beta.1', platform:'macos' };
     case 'wizard_stage': return 'wait|';
     default: return true;
   }
@@ -314,7 +314,7 @@ async function main() {
     assert.deepEqual(dialog.links, ['https://github.com/a']);
     assert.equal(dialog.raw, false);
     assert.equal(dialog.fits, true);
-    assert.match(dialog.version, /v4\.4\.0-beta\.1 → v9\.9\.0-beta\.1/);
+    assert.match(dialog.version, /v4\.4\.0-beta\.2 → v9\.9\.0-beta\.1/);
     await shot(page, 'update-light');
     await page.evaluate(() => document.querySelector('input[name="actaTheme"][value="mono-dark"]')?.click());
     await shot(page, 'update-dark');

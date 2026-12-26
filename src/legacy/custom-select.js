@@ -73,7 +73,7 @@ select[${ENHANCED_FLAG}]:focus, select[${ENHANCED_FLAG}]:focus-visible { outline
   height: ${ROW}px; display: flex; align-items: center; justify-content: space-between;
   padding: 0 10px; cursor: pointer; color: var(--ink); opacity: 0;
   border-left: 2px solid transparent; font: inherit;
-  font-size: calc(12px * var(--acta-font-scale, 1)); letter-spacing: inherit; text-align: left;
+  font-size: inherit; letter-spacing: inherit; text-align: left;
 }
 .acx-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .acx-row svg { flex: none; width: 12px; height: 12px; opacity: 0; color: var(--sage); }
@@ -81,7 +81,7 @@ select[${ENHANCED_FLAG}]:focus, select[${ENHANCED_FLAG}]:focus-visible { outline
 .acx-row.is-sel svg { opacity: 1; }
 .acx-row.is-hover { background: var(--panel); }
 .acx-row.is-dis { color: var(--faint); cursor: not-allowed; background: transparent; }
-.acx-empty { height: ${ROW}px; padding: 0 10px; color: var(--faint); font-size: calc(11px * var(--acta-font-scale, 1)); display: flex; align-items: center; }
+.acx-empty { height: ${ROW}px; padding: 0 10px; color: var(--faint); font-size: inherit; display: flex; align-items: center; }
 @media (prefers-reduced-motion: reduce) {
   .acx-row { opacity: 1 !important; transform: none !important; }
 }
@@ -233,6 +233,12 @@ select[${ENHANCED_FLAG}]:focus, select[${ENHANCED_FLAG}]:focus-visible { outline
     const pz = layoutScale();
     const select = openState?.select;
     if (!select) return;
+    // 选项字号跟随触发器自身的计算字号（select 与 .acx-menu 都套同一层
+    // --acta-ui-scale 缩放），不再写死 12px 导致设置页 14px、筛选栏小字号的菜单字号对不上。
+    const triggerStyle = getComputedStyle(select);
+    menu.style.fontFamily = triggerStyle.fontFamily;
+    menu.style.fontSize = triggerStyle.fontSize;
+    menu.style.letterSpacing = triggerStyle.letterSpacing;
     const rect = select.getBoundingClientRect();
     const host = hostOffset();
     menu.style.left = `${(rect.left - host.x) / pz}px`;
@@ -478,8 +484,11 @@ select[${ENHANCED_FLAG}]:focus, select[${ENHANCED_FLAG}]:focus-visible { outline
 
   const handleDocumentPointerDown = event => {
     if (!openState) return;
+    if (!(event.target instanceof Element)) return;
     if (event.target.closest('.acx-menu')) return;
     if (event.target.closest(`[${ENHANCED_FLAG}]`) === openState.select) return;
+    const label = openState.select.closest('label');
+    if (label && label.contains(event.target)) return;
     settle();
     close();
   };
@@ -576,7 +585,7 @@ select[${ENHANCED_FLAG}]:focus, select[${ENHANCED_FLAG}]:focus-visible { outline
     select.setAttribute(ENHANCED_FLAG, 'true');
     select.classList.add('acx-trigger');
     const trigger = event => {
-      if (event.button !== undefined && event.button !== 0) return;
+      if (event.type === 'mousedown' && event.button !== 0) return;
       if (select.disabled) return;
       event.preventDefault();
       event.stopPropagation();
@@ -585,12 +594,51 @@ select[${ENHANCED_FLAG}]:focus, select[${ENHANCED_FLAG}]:focus-visible { outline
       select.focus({ preventScroll: true });
       openFor(select);
     };
-    select.addEventListener('mousedown', trigger);
+    // 原生 select 弹层有两条唤起路径：mousedown 默认动作，以及 label 激活 /
+    // 键盘 Enter / 脚本 .click() / 触屏合成的 click 默认动作。两条都必须拦截：
+    // - mousedown 与 click 一律 preventDefault，原生弹层无论走哪条路径都弹不出来；
+    // - mousedown 即时切换自绘菜单（保留按下即弹手感），并记下时间戳吞掉同一次按压
+    //   紧随其后的物理鼠标 click（detail > 0），避免「mousedown 开、click 又关」；
+    // - 脚本 .click() / 键盘合成 click 的 detail 为 0，不会被吞掉，照常走 trigger。
+    let lastMouseToggle = 0;
+    select.addEventListener('mousedown', event => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      lastMouseToggle = performance.now();
+      trigger(event);
+    });
+    select.addEventListener('click', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.detail > 0 && performance.now() - lastMouseToggle < 500) {
+        lastMouseToggle = 0;
+        return;
+      }
+      lastMouseToggle = 0;
+      trigger(event);
+    });
     const label = select.closest('label');
-    if (label) label.addEventListener('mousedown', trigger);
+    if (label) {
+      label.addEventListener('mousedown', event => {
+        if (event.button !== 0) return;
+        // 点在 select 本体上的 mousedown 已处理；点在文字/图标上时阻止默认聚焦，
+        // 避免浏览器随后执行 label 激活把焦点与原生弹层一起交给 select。
+        if (event.target === select) return;
+        event.preventDefault();
+        event.stopPropagation();
+      });
+      label.addEventListener('click', event => {
+        // 点在 select 上的 click 由 select 自身处理（已 stopPropagation，不会冒泡到这里）；
+        // 点在 label 文字 / 留白上时在这里统一触发，preventDefault 会取消 label 的默认
+        // 激活行为——浏览器不再向 select 派发第二个合成 click。
+        if (event.target === select || (event.target instanceof Node && select.contains(event.target))) return;
+        trigger(event);
+      });
+    }
     select.addEventListener('keydown', event => {
       if (select.disabled || openState?.select === select) return;
-      if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === ' ') {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Enter' || event.key === ' ') {
         trigger(event);
       }
     });
